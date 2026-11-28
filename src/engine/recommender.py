@@ -49,12 +49,19 @@ from src.engine.sportsbook_math import (
     evaluate_steam_lag,
     format_american,
 )
+from src.engine.reasoning import (
+    assemble_side_aware_reasons,
+    build_moneyline_primary_reason,
+    build_spread_primary_reason,
+    build_total_primary_reason,
+)
 from src.models import atomic_joblib_dump
 from src.models.nba_game import NBAGameModel
 from src.models.nfl_game import NFLGameModel
 from src.models.player_props import (
     PlayerPropsEngine,
     build_prop_primary_reason,
+    build_workload_factor_for_line,
     prop_median_for_type,
     prop_over_prob_for_line,
 )
@@ -70,6 +77,83 @@ def _num_or(value: Any, default: float) -> float:
     return out if math.isfinite(out) else default
 
 
+def _assemble_game_drivers(
+    *,
+    gpred: Any,
+    market_kind: str,
+    picked_side: str,
+    side_prob: float,
+    safety_drivers: list[str],
+    prefix_drivers: list[str] | None = None,
+    home_spread_line: float | None = None,
+    total_line: float | None = None,
+) -> list[str]:
+    """Assemble side- and line-aware drivers for Moneyline, Spread, or Total picks."""
+    h = gpred.home_team
+    a = gpred.away_team
+    side_u = picked_side.upper()
+
+    prefixes: list[str] = []
+    live_sum = str(getattr(gpred, "live_summary", "") or "")
+    if live_sum:
+        prefixes.append(live_sum)
+    for p in prefix_drivers or []:
+        if p and p not in prefixes:
+            prefixes.append(p)
+
+    if market_kind == "MONEYLINE":
+        picked_team = h if side_u == "HOME" else a
+        opp_team = a if side_u == "HOME" else h
+        primary, outweigh_subj = build_moneyline_primary_reason(
+            picked_team=picked_team,
+            opponent_team=opp_team,
+            picked_side=side_u,
+            expected_home_margin=float(gpred.expected_margin),
+            side_prob=float(side_prob),
+        )
+        scope = "SIDE"
+    elif market_kind == "SPREAD":
+        sp_val = float(home_spread_line if home_spread_line is not None else gpred.spread_line)
+        primary, outweigh_subj = build_spread_primary_reason(
+            home_team=h,
+            away_team=a,
+            picked_side=side_u,
+            home_spread_line=sp_val,
+            expected_home_margin=float(gpred.expected_margin),
+            side_prob=float(side_prob),
+        )
+        scope = "SIDE"
+    else:
+        tot_val = float(total_line if total_line is not None else gpred.total_line)
+        primary, outweigh_subj = build_total_primary_reason(
+            picked_side=side_u,
+            total_line=tot_val,
+            expected_total=float(gpred.expected_total),
+            side_prob=float(side_prob),
+        )
+        scope = "TOTAL"
+
+    factors = getattr(gpred, "factors", None)
+    if factors is not None:
+        return assemble_side_aware_reasons(
+            primary_reason=primary,
+            picked_side=side_u,
+            scope=scope,
+            factors=list(factors),
+            safety_drivers=safety_drivers,
+            prefix_drivers=prefixes,
+            outweigh_subject=outweigh_subj,
+            max_items=4,
+        )
+
+    # Graceful fallback for mocked predictions without structured factors
+    out = list(safety_drivers) + prefixes + [primary]
+    for d in getattr(gpred, "drivers", []) or []:
+        if d not in out:
+            out.append(d)
+    return out[:4]
+
+
 def _assemble_prop_drivers(
     *,
     pp: Any,
@@ -80,7 +164,7 @@ def _assemble_prop_drivers(
     safety_drivers: list[str],
     shop_driver: str | None = None,
 ) -> list[str]:
-    """Assemble side- and line-aware prop drivers that always match the chosen bet."""
+    """Assemble side- and line-aware prop drivers where positive factors lead and headwinds are framed as outweighed."""
     is_live = bool(getattr(pp, "is_live", False))
     cur_stat = float(getattr(pp, "current_stat", 0.0) or 0.0)
     proj_mean = float(getattr(pp, "projected_mean", 0.0) or 0.0)
@@ -89,11 +173,12 @@ def _assemble_prop_drivers(
     if proj_median is None:
         proj_median = prop_median_for_type(pp.prop_type, proj_mean, proj_std)
 
+    side_u = "OVER" if str(side).upper() in ("OVER", "YES") else "UNDER"
     primary = build_prop_primary_reason(
         player_name=pp.player_name,
         prop_type=pp.prop_type,
         prop_label=pp.prop_label,
-        side=side,
+        side=side_u,
         line_val=float(line_val),
         proj_mean=proj_mean,
         proj_median=float(proj_median) if proj_median is not None else None,
@@ -103,6 +188,47 @@ def _assemble_prop_drivers(
         current_stat=cur_stat,
         live_time_note=str(getattr(pp, "live_time_note", "") or ""),
     )
+
+    prefixes = [shop_driver] if shop_driver else []
+    factors = getattr(pp, "factors", None)
+    if factors is not None:
+        all_factors = list(factors)
+        if not is_live:
+            wf = build_workload_factor_for_line(
+                recent_avg=getattr(pp, "recent_avg", None),
+                line_val=float(line_val),
+                workload_text=str(getattr(pp, "workload_text", "") or ""),
+                workload_clause=str(getattr(pp, "workload_clause", "") or ""),
+            )
+            if wf is not None:
+                all_factors.append(wf)
+        if is_live:
+            outweigh_subj = "The live pace"
+        elif (side_u == "OVER" and proj_mean >= float(line_val) + 0.25) or (
+            side_u == "UNDER" and proj_mean <= float(line_val) - 0.25
+        ):
+            outweigh_subj = "The model's projection"
+        elif (
+            side_u == "UNDER"
+            and proj_median is not None
+            and float(proj_median) <= float(line_val) + 0.05
+            and proj_mean > float(line_val)
+        ):
+            outweigh_subj = "The lower typical (median) outcome"
+        else:
+            outweigh_subj = "The favorable line pricing"
+        return assemble_side_aware_reasons(
+            primary_reason=primary,
+            picked_side=side_u,
+            scope="PROP",
+            factors=all_factors,
+            safety_drivers=safety_drivers,
+            prefix_drivers=prefixes,
+            outweigh_subject=outweigh_subj,
+            max_items=4,
+        )
+
+    # Graceful fallback for mocked PlayerPropProjection objects without structured factors
     ctx = getattr(pp, "context_drivers", None)
     if ctx is None:
         raw_d = list(getattr(pp, "drivers", []) or [])
@@ -110,10 +236,7 @@ def _assemble_prop_drivers(
     else:
         ctx = list(ctx)
 
-    assembled: list[str] = list(safety_drivers)
-    if shop_driver:
-        assembled.append(shop_driver)
-    assembled.append(primary)
+    assembled: list[str] = list(safety_drivers) + prefixes + [primary]
     assembled.extend(ctx)
     return assembled[:4]
 
@@ -1074,12 +1197,19 @@ class ModelHub:
                 ]
 
         label = f"{h} to Win (Outright)" if best.side == "YES" else f"{a} to Win (or {h} Win: NO)"
-        drivers = list(safety_drivers) + list(gpred.drivers)
+        ml_prefixes: list[str] = []
         if dk_home_p is not None and sharp_home_p is not None and abs(sharp_home_p - dk_home_p) >= 0.03:
-            drivers.insert(
-                1 if is_live else 0,
-                f"DraftKings is lagging the broader market, pricing {h} at a {dk_home_p*100:.1f}% win chance compared to the {sharp_home_p*100:.1f}% consensus.",
+            ml_prefixes.append(
+                f"DraftKings is lagging the broader market, pricing {h} at a {dk_home_p*100:.1f}% win chance compared to the {sharp_home_p*100:.1f}% consensus."
             )
+        drivers = _assemble_game_drivers(
+            gpred=gpred,
+            market_kind="MONEYLINE",
+            picked_side="HOME" if best.side == "YES" else "AWAY",
+            side_prob=float(best.model_prob),
+            safety_drivers=safety_drivers,
+            prefix_drivers=ml_prefixes,
+        )
 
         out = {
             "pick_id": f"{slate_date}:{ev['sport']}:{ev['event_id']}:winner",
@@ -1218,16 +1348,21 @@ class ModelHub:
             else f"{a} {away_fmt} Cover ({h} {home_fmt}: NO)"
         )
 
-        drivers = list(safety_drivers)
+        sp_prefixes: list[str] = []
         sharp_sp = mkt.get("sharp_home_spread")
         if sharp_sp is not None and abs(float(sharp_sp) - sp_line) >= 0.5:
-            drivers.append(
+            sp_prefixes.append(
                 f"DraftKings is offering an off-market spread of {h} {sp_line:+.1f}, compared to the {float(sharp_sp):+.1f} market consensus."
             )
-        drivers.append(
-            f"The model sets a fair spread of {h} {-gpred.expected_margin:+.1f}, compared to the posted {home_fmt} line."
+        drivers = _assemble_game_drivers(
+            gpred=gpred,
+            market_kind="SPREAD",
+            picked_side="HOME" if best.side == "YES" else "AWAY",
+            side_prob=float(best.model_prob),
+            safety_drivers=safety_drivers,
+            prefix_drivers=sp_prefixes,
+            home_spread_line=sp_line,
         )
-        drivers.extend(gpred.drivers[:2])
 
         live_fields = self._event_live_fields(ev, mkt)
         if is_custom:
@@ -1367,16 +1502,21 @@ class ModelHub:
             else f"Under {tot_line:.1f} Total Points (Over: NO)"
         )
 
-        drivers = list(safety_drivers)
+        tot_prefixes: list[str] = []
         sharp_tot = mkt.get("sharp_total_line")
         if sharp_tot is not None and abs(float(sharp_tot) - tot_line) >= 1.0:
-            drivers.append(
+            tot_prefixes.append(
                 f"DraftKings is offering an off-market total of {tot_line:.1f} points, compared to the {float(sharp_tot):.1f} market consensus."
             )
-        drivers.append(
-            f"The model projects {gpred.expected_total:.1f} combined points against the {tot_line:.1f} total line."
+        drivers = _assemble_game_drivers(
+            gpred=gpred,
+            market_kind="TOTAL",
+            picked_side="OVER" if best.side == "YES" else "UNDER",
+            side_prob=float(best.model_prob),
+            safety_drivers=safety_drivers,
+            prefix_drivers=tot_prefixes,
+            total_line=tot_line,
         )
-        drivers.extend(gpred.drivers[:2])
 
         live_fields = self._event_live_fields(ev, mkt)
         if is_custom:
@@ -2468,14 +2608,21 @@ class ModelHub:
                             if other_same is not None
                             else None
                         )
-                        drivers = list(safety_drivers) + list(gpred.drivers)
+                        ml_prefixes: list[str] = []
                         if shop_gain is not None and shop_gain >= 0.005:
                             other_nm = "FanDuel" if other_same.book == "FANDUEL" else "DraftKings"
                             best_nm = "DraftKings" if best_ev.book == "DRAFTKINGS" else "FanDuel"
-                            drivers.insert(
-                                0,
-                                f"{best_nm} offers better odds ({format_american(best_ev.american_odds)}) than {other_nm} ({format_american(other_same.american_odds)}), adding {shop_gain*100:.1f}% in expected value.",
+                            ml_prefixes.append(
+                                f"{best_nm} offers better odds ({format_american(best_ev.american_odds)}) than {other_nm} ({format_american(other_same.american_odds)}), adding {shop_gain*100:.1f}% in expected value."
                             )
+                        drivers = _assemble_game_drivers(
+                            gpred=gpred,
+                            market_kind="MONEYLINE",
+                            picked_side=best_ev.side,
+                            side_prob=float(best_ev.model_prob),
+                            safety_drivers=safety_drivers,
+                            prefix_drivers=ml_prefixes,
+                        )
 
                         picks_all.append(
                             {
@@ -2630,22 +2777,27 @@ class ModelHub:
                             if other_same is not None
                             else None
                         )
-                        drivers = list(safety_drivers)
+                        sp_prefixes: list[str] = []
                         if shop_gain is not None and shop_gain >= 0.005 and other_item is not None:
                             other_nm = "FanDuel" if other_same.book == "FANDUEL" else "DraftKings"
                             best_nm = "DraftKings" if best_ev.book == "DRAFTKINGS" else "FanDuel"
                             if abs(float(best_item["line"]) - float(other_item["line"])) >= 0.25:
-                                drivers.append(
+                                sp_prefixes.append(
                                     f"{best_nm} offers a better spread ({best_item['line']:+.1f} at {format_american(best_ev.american_odds)}) than {other_nm} ({other_item['line']:+.1f} at {format_american(other_same.american_odds)}), adding {shop_gain*100:.1f}% in expected value."
                                 )
                             else:
-                                drivers.append(
+                                sp_prefixes.append(
                                     f"{best_nm} offers better odds ({format_american(best_ev.american_odds)}) than {other_nm} ({format_american(other_same.american_odds)}), adding {shop_gain*100:.1f}% in expected value."
                                 )
-                        drivers.append(
-                            f"The model sets a fair spread of {h} {-gpred.expected_margin:+.1f}, compared to the posted {best_item['home_sp']:+.1f} line."
+                        drivers = _assemble_game_drivers(
+                            gpred=gpred,
+                            market_kind="SPREAD",
+                            picked_side=best_ev.side,
+                            side_prob=float(best_ev.model_prob),
+                            safety_drivers=safety_drivers,
+                            prefix_drivers=sp_prefixes,
+                            home_spread_line=float(best_item["home_sp"]),
                         )
-                        drivers.extend(gpred.drivers[:2])
                         picks_all.append(
                             {
                                 **base_meta,
@@ -2842,22 +2994,27 @@ class ModelHub:
                             if other_same is not None
                             else None
                         )
-                        drivers = list(safety_drivers)
+                        tot_prefixes: list[str] = []
                         if shop_gain is not None and shop_gain >= 0.005 and other_item is not None:
                             other_nm = "FanDuel" if other_same.book == "FANDUEL" else "DraftKings"
                             best_nm = "DraftKings" if best_ev.book == "DRAFTKINGS" else "FanDuel"
                             if abs(float(best_item["line"]) - float(other_item["line"])) >= 0.25:
-                                drivers.append(
+                                tot_prefixes.append(
                                     f"{best_nm} offers a better total ({best_item['line']:.1f} at {format_american(best_ev.american_odds)}) than {other_nm} ({other_item['line']:.1f} at {format_american(other_same.american_odds)}), adding {shop_gain*100:.1f}% in expected value."
                                 )
                             else:
-                                drivers.append(
+                                tot_prefixes.append(
                                     f"{best_nm} offers better odds ({format_american(best_ev.american_odds)}) than {other_nm} ({format_american(other_same.american_odds)}), adding {shop_gain*100:.1f}% in expected value."
                                 )
-                        drivers.append(
-                            f"The model projects {gpred.expected_total:.1f} combined points against the {best_item['line']:.1f} total line."
+                        drivers = _assemble_game_drivers(
+                            gpred=gpred,
+                            market_kind="TOTAL",
+                            picked_side=best_ev.side,
+                            side_prob=float(best_ev.model_prob),
+                            safety_drivers=safety_drivers,
+                            prefix_drivers=tot_prefixes,
+                            total_line=float(best_item["line"]),
                         )
-                        drivers.extend(gpred.drivers[:2])
                         picks_all.append(
                             {
                                 **base_meta,

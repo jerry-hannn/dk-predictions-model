@@ -12,7 +12,7 @@ from src.engine.parlay_math import (
     estimate_leg_pair_correlation,
     evaluate_sportsbook_parlay,
 )
-from src.engine.recommender import ModelHub, _assemble_prop_drivers
+from src.engine.recommender import ModelHub, _assemble_game_drivers, _assemble_prop_drivers
 from src.engine.sportsbook_math import evaluate_steam_lag
 from src.models.nba_game import NBAGameModel
 from src.models.nfl_game import NFLGameModel
@@ -244,7 +244,13 @@ def test_player_props_positional_defense_weather_and_skew_consistency() -> None:
     )
     assert rb_clear is not None and rb_snow is not None
     assert rb_snow.projected_mean > rb_clear.projected_mean
-    assert any("rushing volume" in d.lower() for d in rb_snow.drivers)
+    assert any("rushing volume" in f.text.lower() for f in (rb_snow.factors or []))
+    assert any(
+        "rushing volume" in d.lower()
+        for p in nfl_snow
+        if p.prop_type == "rushing_yards" and p.position == "RB"
+        for d in p.drivers
+    )
 
     # Positional phrasing in NFL drivers (quarterbacks / running backs / wide receivers / tight ends)
     all_nfl_drivers = [d for pp in nfl_clear for d in pp.drivers]
@@ -419,3 +425,116 @@ def test_recommender_steam_and_parlay_reasons_are_plain_sentences() -> None:
         [leg_a, leg_b], custom_parlay_odds=145, correlation_overrides={"0:1": 0.25}
     )
     _assert_plain_sentences([res["correlation_pairs"][0]["reason"]], "parlay custom override reason")
+
+
+def test_polarity_ordering_and_outweighed_headwinds() -> None:
+    nfl_logs = NFLLoader().load_player_logs()
+    nba_logs = NBALoader().load_player_logs()
+    props_engine = PlayerPropsEngine()
+    props_engine.fit(nfl_logs, nba_logs)
+
+    # 1. NFL Under prop in snow vs soft CIN pass defense: snow & script lead, CIN headwind framed as outweighed
+    nfl_snow = props_engine.project_nfl_game_props(
+        home_team="KC",
+        away_team="CIN",
+        expected_spread=-4.5,
+        expected_total=44.5,
+        is_indoor=False,
+        wind_mph=19.0,
+        temp_f=26.0,
+        weather_condition="Snow",
+    )
+    pm = next(p for p in nfl_snow if p.player_name == "Patrick Mahomes" and p.prop_type == "passing_yards")
+    pm_drivers = _assemble_prop_drivers(
+        pp=pm,
+        side="UNDER",
+        line_val=253.5,
+        side_prob=0.64,
+        line_source="DraftKings",
+        safety_drivers=[],
+    )
+    _assert_plain_sentences(pm_drivers, "NFL Under with soft-D headwind")
+    snow_idx = next(i for i, d in enumerate(pm_drivers) if "snow" in d.lower())
+    cin_idx = next(i for i, d in enumerate(pm_drivers) if "cin allowing" in d.lower())
+    assert snow_idx < cin_idx
+    assert "outweigh" in pm_drivers[cin_idx].lower()
+
+    # 2. NBA Over prop with injured star boost vs tough NYK defense: usage boost leads, NYK headwind framed as outweighed
+    base_bos = [
+        p
+        for p in props_engine.project_nba_game_props(home_team="BOS", away_team="NYK")
+        if p.team == "BOS"
+    ]
+    sidelined = base_bos[0].player_name
+    nba_props = props_engine.project_nba_game_props(
+        home_team="BOS",
+        away_team="NYK",
+        expected_spread=-4.0,
+        injuries_by_team={"BOS": [{"player_name": sidelined, "status": "Out"}]},
+    )
+    pg = next(p for p in nba_props if p.team == "BOS" and p.prop_type == "points")
+    pg_drivers = _assemble_prop_drivers(
+        pp=pg,
+        side="OVER",
+        line_val=pg.projected_mean - 1.5,
+        side_prob=0.58,
+        line_source="DraftKings",
+        safety_drivers=[],
+    )
+    _assert_plain_sentences(pg_drivers, "NBA Over with tough-D headwind")
+    usage_idx = next(i for i, d in enumerate(pg_drivers) if sidelined in d)
+    nyk_idx = next(i for i, d in enumerate(pg_drivers) if "nyk holding" in d.lower())
+    assert usage_idx < nyk_idx
+    assert "outweigh" in pg_drivers[nyk_idx].lower()
+
+    # 3. Game Spread underdog & Moneyline underdog when opponent has a headwind advantage
+    nfl_model = NFLGameModel()
+    nfl_model.fit(NFLLoader().load_schedules())
+    g_nfl = nfl_model.predict_matchup(
+        home_team="KC",
+        away_team="BUF",
+        spread_line=-7.5,
+        total_line=45.5,
+        is_indoor=True,
+    )
+    # Pick whichever team is the underdog against the model's projected winner
+    underdog_side = "AWAY" if g_nfl.expected_margin > 0 else "HOME"
+    fav_margin = abs(g_nfl.expected_margin)
+    big_home_sp = -(fav_margin + 4.0) if underdog_side == "AWAY" else (fav_margin + 4.0)
+    sp_drivers = _assemble_game_drivers(
+        gpred=g_nfl,
+        market_kind="SPREAD",
+        picked_side=underdog_side,
+        side_prob=0.61,
+        safety_drivers=[],
+        home_spread_line=big_home_sp,
+    )
+    _assert_plain_sentences(sp_drivers, "Spread underdog cushion")
+    assert "cushion" in sp_drivers[0].lower()
+    if any("strength" in d.lower() or "outperforming" in d.lower() for d in sp_drivers):
+        assert any("outweigh" in d.lower() for d in sp_drivers)
+
+    ml_drivers = _assemble_game_drivers(
+        gpred=g_nfl,
+        market_kind="MONEYLINE",
+        picked_side=underdog_side,
+        side_prob=0.36,
+        safety_drivers=[],
+    )
+    _assert_plain_sentences(ml_drivers, "Moneyline underdog payout")
+    assert "underdog" in ml_drivers[0].lower()
+    assert any("outweigh" in d.lower() for d in ml_drivers)
+
+    # 4. Game Total Under in an indoor dome: dome headwind framed as outweighed
+    tot_drivers = _assemble_game_drivers(
+        gpred=g_nfl,
+        market_kind="TOTAL",
+        picked_side="UNDER",
+        side_prob=0.60,
+        safety_drivers=[],
+        total_line=g_nfl.expected_total + 3.0,
+    )
+    _assert_plain_sentences(tot_drivers, "Indoor Under total")
+    assert "below" in tot_drivers[0].lower()
+    assert any("outweigh" in d.lower() and "indoors" in d.lower() for d in tot_drivers)
+

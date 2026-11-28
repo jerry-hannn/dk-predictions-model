@@ -11,6 +11,7 @@ from scipy.stats import gamma, nbinom, poisson, t as student_t
 
 from src.data.espn_client import classify_injury_status, is_promoted_starter_comment
 from src.engine.dk_math import clamp_prob, normalize_player_name
+from src.engine.reasoning import ReasonFactor, assemble_side_aware_reasons
 
 
 _ROLE_SHIFT_MIN_GAP: dict[str, float] = {
@@ -37,7 +38,7 @@ def _apply_market_role_shift_guard(
     inj_clarity: float,
     has_role_news: bool = False,
     relief_only_qb: bool = False,
-) -> tuple[float, float, float, str | None]:
+) -> tuple[float, float, float, ReasonFactor | None]:
     """
     Detect when a verified live sportsbook line diverges sharply from a player's historical-log
     baseline (e.g. a backup promoted into a starter role after breaking injury/lineup news, or
@@ -59,10 +60,14 @@ def _apply_market_role_shift_guard(
         adj_mean = 0.15 * proj_mean + 0.85 * mkt_line
         adj_std = max(eff_std, 0.30 * mkt_line)
         adj_clarity = min(inj_clarity, 0.55)
-        note = (
-            f"Limited full-start history for {pname} means the {mkt_line:.1f} line reflects an expanded starting role."
+        factor = ReasonFactor(
+            text=f"Limited full-start history for {pname} means the {mkt_line:.1f} line reflects an expanded starting role.",
+            clause=f"limited full-start history for {pname} and an expanded starting role reflected in the {mkt_line:.1f} line",
+            supports="OVER",
+            scope="PROP",
+            weight=4.6,
         )
-        return adj_mean, adj_std, adj_clarity, note
+        return adj_mean, adj_std, adj_clarity, factor
 
     # 2. Upward role shift (backup promoted / starter out / late lineup news)
     up_ratio_thresh = 1.22 if has_role_news else 1.38
@@ -75,10 +80,14 @@ def _apply_market_role_shift_guard(
         adj_mean = (1.0 - sev) * proj_mean + sev * mkt_line
         adj_std = max(eff_std, 0.28 * mkt_line)
         adj_clarity = min(inj_clarity, 0.58)
-        note = (
-            f"The posted {mkt_line:.1f} line sits well above {pname}'s prior-role average ({proj_mean:.1f}), signaling an expanded role or lineup change."
+        factor = ReasonFactor(
+            text=f"The posted {mkt_line:.1f} line sits well above {pname}'s prior-role average ({proj_mean:.1f}), signaling an expanded role or lineup change.",
+            clause=f"the posted {mkt_line:.1f} line sitting well above {pname}'s prior-role average ({proj_mean:.1f}) and signaling an expanded role or lineup change",
+            supports="OVER",
+            scope="PROP",
+            weight=4.6,
         )
-        return adj_mean, adj_std, adj_clarity, note
+        return adj_mean, adj_std, adj_clarity, factor
 
     # 3. Extreme downward role shift (minutes restriction / demotion / return from injury)
     if down_gap >= (1.15 * min_gap) and down_ratio >= 1.48:
@@ -86,10 +95,14 @@ def _apply_market_role_shift_guard(
         adj_mean = (1.0 - sev) * proj_mean + sev * mkt_line
         adj_std = max(eff_std, 0.28 * mkt_line)
         adj_clarity = min(inj_clarity, 0.62)
-        note = (
-            f"The posted {mkt_line:.1f} line sits well below {pname}'s prior average ({proj_mean:.1f}), signaling a reduced role or minutes limit."
+        factor = ReasonFactor(
+            text=f"The posted {mkt_line:.1f} line sits well below {pname}'s prior average ({proj_mean:.1f}), signaling a reduced role or minutes limit.",
+            clause=f"the posted {mkt_line:.1f} line sitting well below {pname}'s prior average ({proj_mean:.1f}) and signaling a reduced role or minutes limit",
+            supports="UNDER",
+            scope="PROP",
+            weight=4.6,
         )
-        return adj_mean, adj_std, adj_clarity, note
+        return adj_mean, adj_std, adj_clarity, factor
 
     return proj_mean, eff_std, inj_clarity, None
 
@@ -121,6 +134,10 @@ class PlayerPropProjection:
     position: str = ""
     context_drivers: list[str] | None = None
     live_time_note: str = ""
+    factors: list[ReasonFactor] | None = None
+    recent_avg: float | None = None
+    workload_text: str = ""
+    workload_clause: str = ""
 
 
 _PLAIN_STAT_NAMES: dict[str, str] = {
@@ -331,6 +348,12 @@ def build_prop_primary_reason(
                 f"The model projects {player_name} for {proj_mean:.1f} {stat_name}, "
                 f"{gap:.1f} above the {est_adj}{line_val:.1f} line{verify_note}."
             )
+        if proj_mean < line_val - 0.25 and side_prob >= 0.50:
+            return (
+                f"Blended with market consensus, {player_name} carries a {side_prob * 100:.0f}% "
+                f"chance to clear {est_adj}{line_val:.1f} {stat_name} (standalone model "
+                f"{proj_mean:.1f}), making the current price attractive{verify_note}."
+            )
         return (
             f"The model projects {player_name} near {proj_mean:.1f} {stat_name} with a "
             f"{side_prob * 100:.0f}% chance to clear the {est_adj}{line_val:.1f} line, "
@@ -350,6 +373,12 @@ def build_prop_primary_reason(
             f"{stat_name}, below the {est_adj}{line_val:.1f} line even though spike games lift "
             f"the average to {proj_mean:.1f}{verify_note}."
         )
+    if proj_mean > line_val + 0.25 and side_prob >= 0.50:
+        return (
+            f"Blended with market consensus, {player_name} carries a {side_prob * 100:.0f}% "
+            f"chance to stay under {est_adj}{line_val:.1f} {stat_name} (standalone model "
+            f"{proj_mean:.1f}), making the current price attractive{verify_note}."
+        )
     return (
         f"The model gives {player_name} a {side_prob * 100:.0f}% chance to stay under the "
         f"{est_adj}{line_val:.1f} {stat_name} line (projecting {proj_mean:.1f}), making the "
@@ -357,15 +386,15 @@ def build_prop_primary_reason(
     )
 
 
-def _format_positional_defense_driver(
+def _build_positional_defense_factor(
     *,
     opp: str,
     pos: str,
     stat_name: str,
     pos_info: dict[str, float] | None,
     fallback_mult: float,
-) -> str | None:
-    """Format a specific plain-English opponent positional defense reason when meaningful."""
+) -> ReasonFactor | None:
+    """Build a directional opponent positional defense ReasonFactor when meaningful."""
     pos_plural = _plain_pos_plural(pos)
     if pos_info and pos_plural:
         pct_diff = float(pos_info.get("pct_diff", 0.0))
@@ -373,24 +402,82 @@ def _format_positional_defense_driver(
         lg_avg = float(pos_info.get("lg_avg", 0.0))
         factor = float(pos_info.get("factor", 1.0))
         if abs(pct_diff) >= 5.0 or abs(factor - 1.0) >= 0.025:
+            wt = min(4.5, max(1.8, abs(pct_diff) / 4.0))
             if pct_diff > 0:
-                return (
-                    f"{opp} allows {abs(pct_diff):.0f}% more {stat_name} per game to {pos_plural} "
-                    f"than the league average ({opp_avg:.1f} vs. {lg_avg:.1f})."
+                return ReasonFactor(
+                    text=(
+                        f"{opp} allows {abs(pct_diff):.0f}% more {stat_name} per game to {pos_plural} "
+                        f"than the league average ({opp_avg:.1f} vs. {lg_avg:.1f})."
+                    ),
+                    clause=(
+                        f"{opp} allowing {abs(pct_diff):.0f}% more {stat_name} per game to {pos_plural} "
+                        f"than the league average ({opp_avg:.1f} vs. {lg_avg:.1f})"
+                    ),
+                    supports="OVER",
+                    scope="PROP",
+                    weight=wt,
                 )
-            return (
-                f"{opp} holds {pos_plural} to {abs(pct_diff):.0f}% fewer {stat_name} per game "
-                f"than the league average ({opp_avg:.1f} vs. {lg_avg:.1f})."
+            return ReasonFactor(
+                text=(
+                    f"{opp} holds {pos_plural} to {abs(pct_diff):.0f}% fewer {stat_name} per game "
+                    f"than the league average ({opp_avg:.1f} vs. {lg_avg:.1f})."
+                ),
+                clause=(
+                    f"{opp} holding {pos_plural} to {abs(pct_diff):.0f}% fewer {stat_name} per game "
+                    f"than the league average ({opp_avg:.1f} vs. {lg_avg:.1f})"
+                ),
+                supports="UNDER",
+                scope="PROP",
+                weight=wt,
             )
         return None
 
     if abs(fallback_mult - 1.0) >= 0.03:
         pct_diff = abs(fallback_mult - 1.0) * 100.0
         target_txt = pos_plural or "opponents"
+        wt = min(3.5, max(1.5, pct_diff / 3.0))
         if fallback_mult > 1.0:
-            return f"{opp} allows {pct_diff:.0f}% more {stat_name} per game to {target_txt} than average."
-        return f"{opp} holds {target_txt} to {pct_diff:.0f}% fewer {stat_name} per game than average."
+            return ReasonFactor(
+                text=f"{opp} allows {pct_diff:.0f}% more {stat_name} per game to {target_txt} than average.",
+                clause=f"{opp} allowing {pct_diff:.0f}% more {stat_name} per game to {target_txt} than average",
+                supports="OVER",
+                scope="PROP",
+                weight=wt,
+            )
+        return ReasonFactor(
+            text=f"{opp} holds {target_txt} to {pct_diff:.0f}% fewer {stat_name} per game than average.",
+            clause=f"{opp} holding {target_txt} to {pct_diff:.0f}% fewer {stat_name} per game than average",
+            supports="UNDER",
+            scope="PROP",
+            weight=wt,
+        )
     return None
+
+
+def build_workload_factor_for_line(
+    *,
+    recent_avg: float | None,
+    line_val: float,
+    workload_text: str,
+    workload_clause: str,
+) -> ReasonFactor | None:
+    """Classify recent workload/form as supporting OVER, UNDER, or NEUTRAL against `line_val`."""
+    if not workload_text or not workload_clause or recent_avg is None:
+        return None
+    diff = float(recent_avg) - float(line_val)
+    if diff >= 0.35:
+        supports = "OVER"
+    elif diff <= -0.35:
+        supports = "UNDER"
+    else:
+        supports = "NEUTRAL"
+    return ReasonFactor(
+        text=workload_text,
+        clause=workload_clause,
+        supports=supports,
+        scope="PROP",
+        weight=1.6,
+    )
 
 
 class PlayerPropsEngine:
@@ -845,22 +932,40 @@ class PlayerPropsEngine:
 
                 # Live blowout benching & foul-trouble adjustments
                 live_min_mult = 1.0
-                live_notes: list[str] = []
+                live_factors: list[ReasonFactor] = []
                 if is_live:
                     if live_period >= 4 and live_abs_diff >= 18.0:
                         live_min_mult *= 0.38
-                        live_notes.append(
-                            f"With a {int(live_abs_diff)}-point fourth-quarter blowout, starters may sit early."
+                        live_factors.append(
+                            ReasonFactor(
+                                text=f"With a {int(live_abs_diff)}-point fourth-quarter blowout, starters may sit early.",
+                                clause=f"a {int(live_abs_diff)}-point fourth-quarter blowout risking early starter benching",
+                                supports="UNDER",
+                                scope="PROP",
+                                weight=4.5,
+                            )
                         )
                     elif live_period == 3 and live_abs_diff >= 20.0:
                         live_min_mult *= 0.68
-                        live_notes.append(
-                            f"A {int(live_abs_diff)}-point blowout could cut into this player's remaining minutes."
+                        live_factors.append(
+                            ReasonFactor(
+                                text=f"A {int(live_abs_diff)}-point blowout could cut into this player's remaining minutes.",
+                                clause=f"a {int(live_abs_diff)}-point blowout potentially cutting remaining minutes",
+                                supports="UNDER",
+                                scope="PROP",
+                                weight=3.8,
+                            )
                         )
                     elif live_period >= 4 and live_abs_diff >= 14.0 and rem_mins <= 6.0:
                         live_min_mult *= 0.55
-                        live_notes.append(
-                            "A large late-game margin could limit playing time down the stretch."
+                        live_factors.append(
+                            ReasonFactor(
+                                text="A large late-game margin could limit playing time down the stretch.",
+                                clause="a large late-game margin potentially limiting playing time",
+                                supports="UNDER",
+                                scope="PROP",
+                                weight=3.2,
+                            )
                         )
 
                     if p_live is not None:
@@ -873,8 +978,14 @@ class PlayerPropsEngine:
                         ):
                             live_min_mult *= 0.78
                             base_inj_clarity = min(base_inj_clarity, 0.72)
-                            live_notes.append(
-                                f"Foul trouble ({int(fouls)} personal fouls) could reduce remaining playing time."
+                            live_factors.append(
+                                ReasonFactor(
+                                    text=f"Foul trouble ({int(fouls)} personal fouls) could reduce remaining playing time.",
+                                    clause=f"foul trouble ({int(fouls)} personal fouls) risking fewer remaining minutes",
+                                    supports="UNDER",
+                                    scope="PROP",
+                                    weight=3.4,
+                                )
                             )
 
                 for col, label, tail_fn in self.NBA_PROPS:
@@ -917,6 +1028,9 @@ class PlayerPropsEngine:
                     stat_name = _plain_stat_name(col, label)
                     live_time_note = ""
                     inj_clarity = base_inj_clarity
+                    prop_factors: list[ReasonFactor] = []
+                    workload_text = ""
+                    workload_clause = ""
 
                     if is_live:
                         cur_stat = float(p_live.get(col, 0.0) or 0.0) if p_live else 0.0
@@ -997,8 +1111,16 @@ class PlayerPropsEngine:
                             current_stat=cur_stat,
                             live_time_note=live_time_note,
                         )
-                        context_drivers = list(live_notes[:2])
-                        drivers = [primary_driver] + context_drivers
+                        prop_factors = list(live_factors[:2])
+                        drivers = assemble_side_aware_reasons(
+                            primary_reason=primary_driver,
+                            picked_side=default_side,
+                            scope="PROP",
+                            factors=prop_factors,
+                            outweigh_subject="The strong live pace",
+                            max_items=4,
+                        )
+                        context_drivers = drivers[1:]
                     else:
                         cur_stat = 0.0
                         raw_proj_mean = blended_rate * full_proj_min * pace_adj * opp_mult * boost_mult
@@ -1013,9 +1135,9 @@ class PlayerPropsEngine:
                             if mkt_prop is not None
                             else mkt_anchor + 0.65 * (raw_proj_mean - mkt_anchor)
                         )
-                        role_shift_note: str | None = None
+                        role_shift_factor: ReasonFactor | None = None
                         if mkt_prop is not None:
-                            proj_mean, eff_std, inj_clarity, role_shift_note = _apply_market_role_shift_guard(
+                            proj_mean, eff_std, inj_clarity, role_shift_factor = _apply_market_role_shift_guard(
                                 pname=pname,
                                 col=col,
                                 proj_mean=proj_mean,
@@ -1071,57 +1193,117 @@ class PlayerPropsEngine:
                             side_prob=over_p if default_side == "OVER" else (1.0 - over_p),
                             line_source=line_src,
                         )
-                        context_drivers = []
-                        if role_shift_note:
-                            context_drivers.append(role_shift_note)
-                        pos_def_txt = _format_positional_defense_driver(
+                        if role_shift_factor is not None:
+                            prop_factors.append(role_shift_factor)
+                        pos_def_factor = _build_positional_defense_factor(
                             opp=opp,
                             pos=pos,
                             stat_name=stat_name,
                             pos_info=pos_info,
                             fallback_mult=opp_mult,
                         )
-                        if pos_def_txt:
-                            context_drivers.append(pos_def_txt)
+                        if pos_def_factor is not None:
+                            prop_factors.append(pos_def_factor)
                         if min_boost >= 2.0 and (sidelined_same_pos or sidelined_stars):
                             names_txt = " and ".join((sidelined_same_pos or sidelined_stars)[:2])
-                            context_drivers.append(
-                                f"With {names_txt} sidelined, {pname} is projected for about {min_boost:.0f} extra minutes and a larger offensive role."
+                            prop_factors.append(
+                                ReasonFactor(
+                                    text=f"With {names_txt} sidelined, {pname} is projected for about {min_boost:.0f} extra minutes and a larger offensive role.",
+                                    clause=f"about {min_boost:.0f} extra projected minutes and a larger role with {names_txt} sidelined",
+                                    supports="OVER",
+                                    scope="PROP",
+                                    weight=4.1,
+                                )
                             )
                         elif usage_boost > 1.02:
+                            pct_u = (usage_boost - 1.0) * 100.0
                             if sidelined_stars:
                                 names_txt = " and ".join(sidelined_stars)
-                                context_drivers.append(
-                                    f"With {names_txt} sidelined, {pname} is projected for a {(usage_boost - 1.0)*100:.1f}% boost in offensive usage."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"With {names_txt} sidelined, {pname} is projected for a {pct_u:.1f}% boost in offensive usage.",
+                                        clause=f"a {pct_u:.1f}% usage boost with {names_txt} sidelined",
+                                        supports="OVER",
+                                        scope="PROP",
+                                        weight=3.8,
+                                    )
                                 )
                             else:
-                                context_drivers.append(
-                                    f"Injured teammates are expected to increase {pname}'s offensive usage by {(usage_boost - 1.0)*100:.1f}%."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"Injured teammates are expected to increase {pname}'s offensive usage by {pct_u:.1f}%.",
+                                        clause=f"a {pct_u:.1f}% usage boost from injured teammates",
+                                        supports="OVER",
+                                        scope="PROP",
+                                        weight=3.5,
+                                    )
                                 )
                         if blowout_haircut < 1.0:
-                            context_drivers.append(
-                                f"A lopsided {abs(expected_spread):.1f}-point spread raises the risk of reduced fourth-quarter minutes for starters."
+                            prop_factors.append(
+                                ReasonFactor(
+                                    text=f"A lopsided {abs(expected_spread):.1f}-point spread raises the risk of reduced fourth-quarter minutes for starters.",
+                                    clause=f"a lopsided {abs(expected_spread):.1f}-point spread risking fewer fourth-quarter minutes",
+                                    supports="UNDER",
+                                    scope="PROP",
+                                    weight=3.4,
+                                )
                             )
                         if abs(pace_factor - 1.0) >= 0.02:
                             if pace_factor > 1.0:
-                                context_drivers.append(
-                                    f"A faster projected tempo ({expected_pace:.1f} possessions per game) creates extra opportunities for {stat_name}."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"A faster projected tempo ({expected_pace:.1f} possessions per game) creates extra opportunities for {stat_name}.",
+                                        clause=f"a faster projected tempo ({expected_pace:.1f} possessions per game)",
+                                        supports="OVER",
+                                        scope="PROP",
+                                        weight=2.4,
+                                    )
                                 )
                             else:
-                                context_drivers.append(
-                                    f"A slower projected tempo ({expected_pace:.1f} possessions per game) could limit opportunities for {stat_name}."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"A slower projected tempo ({expected_pace:.1f} possessions per game) could limit opportunities for {stat_name}.",
+                                        clause=f"a slower projected tempo ({expected_pace:.1f} possessions per game)",
+                                        supports="UNDER",
+                                        scope="PROP",
+                                        weight=2.4,
+                                    )
                                 )
                         if abs(ewma_min - season_min) >= 2.5:
                             trend_dir = "climbed" if ewma_min > season_min else "dipped"
                             cmp_dir = "up from" if ewma_min > season_min else "down from"
-                            context_drivers.append(
+                            workload_text = (
                                 f"{pname}'s playing time has {trend_dir} to {ewma_min:.0f} minutes per game recently ({cmp_dir} {season_min:.0f} on the season), averaging {ewma_val:.1f} {stat_name}."
                             )
+                            workload_clause = (
+                                f"{pname} averaging {ewma_val:.1f} {stat_name} in {ewma_min:.0f} minutes per game recently"
+                            )
                         else:
-                            context_drivers.append(
+                            workload_text = (
                                 f"{pname} is projected for about {full_proj_min:.0f} minutes and has averaged {ewma_val:.1f} {stat_name} over recent games."
                             )
-                        drivers = [primary_driver] + context_drivers[:3]
+                            workload_clause = (
+                                f"{pname} averaging {ewma_val:.1f} {stat_name} in about {full_proj_min:.0f} minutes recently"
+                            )
+
+                        all_factors = list(prop_factors)
+                        wf = build_workload_factor_for_line(
+                            recent_avg=ewma_val,
+                            line_val=line_val,
+                            workload_text=workload_text,
+                            workload_clause=workload_clause,
+                        )
+                        if wf is not None:
+                            all_factors.append(wf)
+                        drivers = assemble_side_aware_reasons(
+                            primary_reason=primary_driver,
+                            picked_side=default_side,
+                            scope="PROP",
+                            factors=all_factors,
+                            outweigh_subject="The model's projection",
+                            max_items=4,
+                        )
+                        context_drivers = drivers[1:]
 
                     out.append(
                         PlayerPropProjection(
@@ -1150,6 +1332,10 @@ class PlayerPropsEngine:
                             position=pos,
                             context_drivers=context_drivers[:3],
                             live_time_note=live_time_note,
+                            factors=prop_factors,
+                            recent_avg=round(ewma_val, 2),
+                            workload_text=workload_text,
+                            workload_clause=workload_clause,
                         )
                     )
         return out
@@ -1505,7 +1691,7 @@ class PlayerPropsEngine:
                     shrunk_base = 0.55 * season_avg + 0.45 * ewma_val
 
                     # Positional teammate-out workload redistribution
-                    teammate_boost_note: str | None = None
+                    teammate_boost_factor: ReasonFactor | None = None
                     base_before_red = shrunk_base
                     if pos == "RB" and col == "rushing_yards" and vac_rb_ry >= 12.0:
                         rb_share = 0.52 / max(1, min(2, active_rb_count))
@@ -1513,8 +1699,12 @@ class PlayerPropsEngine:
                         shrunk_base = min(118.0, shrunk_base + add_ry)
                         if sidelined_same_pos_names and (shrunk_base - base_before_red) >= 8.0:
                             names_txt = " and ".join(sidelined_same_pos_names[:2])
-                            teammate_boost_note = (
-                                f"With {names_txt} sidelined, {pname} is projected for an expanded rushing workload."
+                            teammate_boost_factor = ReasonFactor(
+                                text=f"With {names_txt} sidelined, {pname} is projected for an expanded rushing workload.",
+                                clause=f"an expanded rushing workload for {pname} with {names_txt} sidelined",
+                                supports="OVER",
+                                scope="PROP",
+                                weight=4.0,
                             )
                     elif col == "receiving_yards" and vac_rec_yds >= 15.0:
                         pc_div = max(1.5, min(3.5, float(active_pass_catcher_count or 2)))
@@ -1522,8 +1712,12 @@ class PlayerPropsEngine:
                         shrunk_base = min(115.0, shrunk_base + add_recy)
                         if sidelined_same_pos_names and (shrunk_base - base_before_red) >= 5.0:
                             names_txt = " and ".join(sidelined_same_pos_names[:2])
-                            teammate_boost_note = (
-                                f"With {names_txt} sidelined, {pname} is projected for an expanded target share."
+                            teammate_boost_factor = ReasonFactor(
+                                text=f"With {names_txt} sidelined, {pname} is projected for an expanded target share.",
+                                clause=f"an expanded target share for {pname} with {names_txt} sidelined",
+                                supports="OVER",
+                                scope="PROP",
+                                weight=4.0,
                             )
                     elif col == "receptions" and vac_recs >= 1.2:
                         pc_div = max(1.5, min(3.5, float(active_pass_catcher_count or 2)))
@@ -1531,8 +1725,12 @@ class PlayerPropsEngine:
                         shrunk_base = min(9.5, shrunk_base + add_rec)
                         if sidelined_same_pos_names and (shrunk_base - base_before_red) >= 0.45:
                             names_txt = " and ".join(sidelined_same_pos_names[:2])
-                            teammate_boost_note = (
-                                f"With {names_txt} sidelined, {pname} is projected for an expanded target share."
+                            teammate_boost_factor = ReasonFactor(
+                                text=f"With {names_txt} sidelined, {pname} is projected for an expanded target share.",
+                                clause=f"an expanded target share for {pname} with {names_txt} sidelined",
+                                supports="OVER",
+                                scope="PROP",
+                                weight=4.0,
                             )
 
                     eff_vol = max(ewma_val, shrunk_base)
@@ -1569,6 +1767,9 @@ class PlayerPropsEngine:
                     stat_name = _plain_stat_name(col, label)
                     live_time_note = ""
                     inj_clarity = base_inj_clarity
+                    prop_factors: list[ReasonFactor] = []
+                    workload_text = ""
+                    workload_clause = ""
 
                     if is_live:
                         cur_stat = float(p_live.get(col, 0.0) or 0.0) if p_live else 0.0
@@ -1647,17 +1848,36 @@ class PlayerPropsEngine:
                             current_stat=cur_stat,
                             live_time_note=live_time_note,
                         )
-                        context_drivers: list[str] = []
                         if abs(trailing_tilt) >= 0.6:
                             if trailing_tilt > 0:
-                                context_drivers.append(
-                                    "Trailing on the scoreboard should push the offense into a heavier passing game."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text="Trailing on the scoreboard should push the offense into a heavier passing game.",
+                                        clause="trailing on the scoreboard pushing a heavier passing game",
+                                        supports="OVER" if is_air_prop else "UNDER",
+                                        scope="PROP",
+                                        weight=3.2,
+                                    )
                                 )
                             else:
-                                context_drivers.append(
-                                    "Protecting a lead should shift the offense toward running the ball to burn clock."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text="Protecting a lead should shift the offense toward running the ball to burn clock.",
+                                        clause="protecting a lead shifting play-calling toward running the ball",
+                                        supports="UNDER" if is_air_prop else "OVER",
+                                        scope="PROP",
+                                        weight=3.2,
+                                    )
                                 )
-                        drivers = [primary_driver] + context_drivers
+                        drivers = assemble_side_aware_reasons(
+                            primary_reason=primary_driver,
+                            picked_side=default_side,
+                            scope="PROP",
+                            factors=prop_factors,
+                            outweigh_subject="The live pace",
+                            max_items=4,
+                        )
+                        context_drivers = drivers[1:]
                     else:
                         cur_stat = 0.0
                         raw_proj_mean = shrunk_base * opp_mult * script_env
@@ -1672,9 +1892,9 @@ class PlayerPropsEngine:
                             if mkt_prop is not None
                             else mkt_anchor + 0.65 * (raw_proj_mean - mkt_anchor)
                         )
-                        role_shift_note: str | None = None
+                        role_shift_factor: ReasonFactor | None = None
                         if mkt_prop is not None:
-                            proj_mean, eff_std, inj_clarity, role_shift_note = _apply_market_role_shift_guard(
+                            proj_mean, eff_std, inj_clarity, role_shift_factor = _apply_market_role_shift_guard(
                                 pname=pname,
                                 col=col,
                                 proj_mean=proj_mean,
@@ -1684,7 +1904,7 @@ class PlayerPropsEngine:
                                 has_role_news=(
                                     is_promoted
                                     or bool(sidelined_same_pos_names)
-                                    or teammate_boost_note is not None
+                                    or teammate_boost_factor is not None
                                 ),
                                 relief_only_qb=relief_only_qb,
                             )
@@ -1735,48 +1955,77 @@ class PlayerPropsEngine:
                             side_prob=over_p if default_side == "OVER" else (1.0 - over_p),
                             line_source=line_src,
                         )
-                        context_drivers = []
-                        if role_shift_note:
-                            context_drivers.append(role_shift_note)
-                        if teammate_boost_note:
-                            context_drivers.append(teammate_boost_note)
+                        if role_shift_factor is not None:
+                            prop_factors.append(role_shift_factor)
+                        if teammate_boost_factor is not None:
+                            prop_factors.append(teammate_boost_factor)
 
                         # 1. Position-specific opponent defense
-                        pos_def_txt = _format_positional_defense_driver(
+                        pos_def_factor = _build_positional_defense_factor(
                             opp=opp,
                             pos=pos,
                             stat_name=stat_name,
                             pos_info=pos_info,
                             fallback_mult=opp_mult,
                         )
-                        if pos_def_txt:
-                            context_drivers.append(pos_def_txt)
+                        if pos_def_factor is not None:
+                            prop_factors.append(pos_def_factor)
 
                         # 2. Outdoor weather or indoor dome environment
                         if not is_indoor:
                             if is_air_prop:
                                 if has_snow:
                                     wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
-                                    context_drivers.append(
-                                        f"Outdoor snow ({eff_temp:.0f}°F{wind_part}) should make throwing and catching tougher."
+                                    prop_factors.append(
+                                        ReasonFactor(
+                                            text=f"Outdoor snow ({eff_temp:.0f}°F{wind_part}) should make throwing and catching tougher.",
+                                            clause=f"outdoor snow ({eff_temp:.0f}°F{wind_part}) making throwing and catching tougher",
+                                            supports="UNDER",
+                                            scope="PROP",
+                                            weight=4.2,
+                                        )
                                     )
                                 elif has_rain:
                                     wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
-                                    context_drivers.append(
-                                        f"Outdoor rain ({eff_temp:.0f}°F{wind_part}) tends to dampen passing volume and accuracy."
+                                    prop_factors.append(
+                                        ReasonFactor(
+                                            text=f"Outdoor rain ({eff_temp:.0f}°F{wind_part}) tends to dampen passing volume and accuracy.",
+                                            clause=f"outdoor rain ({eff_temp:.0f}°F{wind_part}) dampening passing efficiency",
+                                            supports="UNDER",
+                                            scope="PROP",
+                                            weight=3.6,
+                                        )
                                     )
                                 elif likely_precip:
-                                    context_drivers.append(
-                                        f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F) could limit downfield passing."
+                                    prop_factors.append(
+                                        ReasonFactor(
+                                            text=f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F) could limit downfield passing.",
+                                            clause=f"a {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F)",
+                                            supports="UNDER",
+                                            scope="PROP",
+                                            weight=2.6,
+                                        )
                                     )
                                 elif eff_wind >= 14.0:
                                     cold_part = f" and {eff_temp:.0f}°F temperatures" if eff_temp <= 38.0 else ""
-                                    context_drivers.append(
-                                        f"Strong {eff_wind:.0f} mph outdoor winds{cold_part} should limit downfield passing."
+                                    prop_factors.append(
+                                        ReasonFactor(
+                                            text=f"Strong {eff_wind:.0f} mph outdoor winds{cold_part} should limit downfield passing.",
+                                            clause=f"strong {eff_wind:.0f} mph outdoor winds{cold_part}",
+                                            supports="UNDER",
+                                            scope="PROP",
+                                            weight=3.5,
+                                        )
                                     )
                                 elif eff_temp <= 32.0:
-                                    context_drivers.append(
-                                        f"Freezing {eff_temp:.0f}°F outdoor temperatures typically reduce passing efficiency."
+                                    prop_factors.append(
+                                        ReasonFactor(
+                                            text=f"Freezing {eff_temp:.0f}°F outdoor temperatures typically reduce passing efficiency.",
+                                            clause=f"freezing {eff_temp:.0f}°F outdoor temperatures",
+                                            supports="UNDER",
+                                            scope="PROP",
+                                            weight=2.8,
+                                        )
                                     )
                             else:
                                 # Rushing prop in adverse outdoor weather
@@ -1794,60 +2043,137 @@ class PlayerPropsEngine:
                                         cond_desc = ", ".join(cond_bits[:-1]) + f", and {cond_bits[-1]}"
                                     else:
                                         cond_desc = " and ".join(cond_bits)
-                                    context_drivers.append(
-                                        f"Tough outdoor weather ({cond_desc}) typically shifts offenses toward heavier rushing volume."
+                                    prop_factors.append(
+                                        ReasonFactor(
+                                            text=f"Tough outdoor weather ({cond_desc}) typically shifts offenses toward heavier rushing volume.",
+                                            clause=f"tough outdoor weather ({cond_desc}) favoring heavier rushing volume",
+                                            supports="OVER",
+                                            scope="PROP",
+                                            weight=3.4,
+                                        )
                                     )
                         elif is_air_prop:
-                            context_drivers.append(
-                                "Playing indoors on fast turf provides a clean environment for the passing game."
+                            prop_factors.append(
+                                ReasonFactor(
+                                    text="Playing indoors on fast turf provides a clean environment for the passing game.",
+                                    clause="playing indoors on fast turf",
+                                    supports="OVER",
+                                    scope="PROP",
+                                    weight=1.9,
+                                )
                             )
 
                         # 3. Game total / pregame script context
                         if expected_total >= 48.5:
-                            context_drivers.append(
-                                f"A high {expected_total:.1f}-point projected game total points to extra offensive volume."
+                            prop_factors.append(
+                                ReasonFactor(
+                                    text=f"A high {expected_total:.1f}-point projected game total points to extra offensive volume.",
+                                    clause=f"a high {expected_total:.1f}-point projected game total",
+                                    supports="OVER",
+                                    scope="PROP",
+                                    weight=2.6,
+                                )
                             )
                         elif expected_total <= 41.0:
-                            context_drivers.append(
-                                f"A low {expected_total:.1f}-point projected game total could cap overall offensive volume."
+                            prop_factors.append(
+                                ReasonFactor(
+                                    text=f"A low {expected_total:.1f}-point projected game total could cap overall offensive volume.",
+                                    clause=f"a low {expected_total:.1f}-point projected game total",
+                                    supports="UNDER",
+                                    scope="PROP",
+                                    weight=2.6,
+                                )
                             )
                         elif abs(trailing_tilt) >= 0.35:
                             if is_air_prop and trailing_tilt > 0:
-                                context_drivers.append(
-                                    f"Projected as an underdog, {team} may need to lean more heavily on the passing game."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"Projected as an underdog, {team} may need to lean more heavily on the passing game.",
+                                        clause=f"{team} projecting as an underdog likely to pass more",
+                                        supports="OVER",
+                                        scope="PROP",
+                                        weight=2.3,
+                                    )
                                 )
                             elif is_air_prop and trailing_tilt < 0:
-                                context_drivers.append(
-                                    f"As a solid favorite, {team} could lean more on the run if they build a lead."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"As a solid favorite, {team} could lean more on the run if they build a lead.",
+                                        clause=f"{team} being a solid favorite that could lean on the run",
+                                        supports="UNDER",
+                                        scope="PROP",
+                                        weight=2.3,
+                                    )
                                 )
                             elif (not is_air_prop) and trailing_tilt < 0:
-                                context_drivers.append(
-                                    f"As a solid favorite, {team} is positioned to lean on the run game to protect a lead."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"As a solid favorite, {team} is positioned to lean on the run game to protect a lead.",
+                                        clause=f"{team} being a solid favorite positioned to run more",
+                                        supports="OVER",
+                                        scope="PROP",
+                                        weight=2.5,
+                                    )
                                 )
                             elif (not is_air_prop) and trailing_tilt > 0:
-                                context_drivers.append(
-                                    f"Projected as an underdog, {team} could shift away from the run if they fall behind."
+                                prop_factors.append(
+                                    ReasonFactor(
+                                        text=f"Projected as an underdog, {team} could shift away from the run if they fall behind.",
+                                        clause=f"{team} projecting as an underdog that could shift away from the run",
+                                        supports="UNDER",
+                                        scope="PROP",
+                                        weight=2.5,
+                                    )
                                 )
 
-                        # 4. Concrete recent workload & form baseline
+                        # 4. Concrete recent workload & form baseline (polarity checked vs actual line!)
                         if "passing" in col and recent_attempts >= 15.0:
-                            context_drivers.append(
+                            workload_text = (
                                 f"{pname} has averaged {recent_attempts:.1f} pass attempts and {ewma_val:.1f} {stat_name} per game recently."
                             )
+                            workload_clause = (
+                                f"{pname} averaging {ewma_val:.1f} {stat_name} on {recent_attempts:.1f} attempts per game recently"
+                            )
                         elif col == "rushing_yards" and recent_carries >= 5.0:
-                            context_drivers.append(
+                            workload_text = (
                                 f"{pname} has averaged {recent_carries:.1f} carries and {ewma_val:.1f} rushing yards per game recently."
                             )
+                            workload_clause = (
+                                f"{pname} averaging {ewma_val:.1f} rushing yards on {recent_carries:.1f} carries per game recently"
+                            )
                         elif ("receiving" in col or col == "receptions") and recent_targets >= 2.5:
-                            context_drivers.append(
+                            workload_text = (
                                 f"{pname} has drawn {recent_targets:.1f} targets per game recently, averaging {ewma_val:.1f} {stat_name}."
                             )
+                            workload_clause = (
+                                f"{pname} averaging {ewma_val:.1f} {stat_name} on {recent_targets:.1f} targets per game recently"
+                            )
                         else:
-                            context_drivers.append(
-                                f"{pname} has averaged {ewma_val:.1f} {stat_name} over recent games ({season_avg:.1f} across the full sample)."
+                            workload_text = (
+                                f"{pname} has averaged {ewma_val:.1f} {stat_name} over recent games."
+                            )
+                            workload_clause = (
+                                f"{pname} averaging {ewma_val:.1f} {stat_name} over recent games"
                             )
 
-                        drivers = [primary_driver] + context_drivers[:3]
+                        all_factors = list(prop_factors)
+                        wf = build_workload_factor_for_line(
+                            recent_avg=ewma_val,
+                            line_val=line_val,
+                            workload_text=workload_text,
+                            workload_clause=workload_clause,
+                        )
+                        if wf is not None:
+                            all_factors.append(wf)
+                        drivers = assemble_side_aware_reasons(
+                            primary_reason=primary_driver,
+                            picked_side=default_side,
+                            scope="PROP",
+                            factors=all_factors,
+                            outweigh_subject="The model's projection",
+                            max_items=4,
+                        )
+                        context_drivers = drivers[1:]
 
                     out.append(
                         PlayerPropProjection(
@@ -1876,6 +2202,10 @@ class PlayerPropsEngine:
                             position=pos,
                             context_drivers=context_drivers[:3],
                             live_time_note=live_time_note,
+                            factors=prop_factors,
+                            recent_avg=round(ewma_val, 2),
+                            workload_text=workload_text,
+                            workload_clause=workload_clause,
                         )
                     )
         return out

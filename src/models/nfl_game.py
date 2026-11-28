@@ -20,6 +20,7 @@ from src.models import atomic_joblib_dump
 from src.config import get_settings
 from src.data.espn_client import classify_injury_status
 from src.engine.dk_math import clamp_prob, inv_logit, logit
+from src.engine.reasoning import ReasonFactor
 
 
 @dataclass
@@ -36,6 +37,8 @@ class NFLGamePrediction:
     drivers: list[str]
     injury_clarity: float
     is_live: bool = False
+    factors: list[ReasonFactor] | None = None
+    live_summary: str = ""
 
 
 class NFLGameModel:
@@ -321,6 +324,8 @@ class NFLGameModel:
         inj_adj_margin = 0.0
         injury_clarity = 1.0
         drivers: list[str] = []
+        factors: list[ReasonFactor] = []
+        live_summary = ""
 
         if injuries_by_team:
             for team_code, sign in ((h, -1.0), (a, 1.0)):
@@ -333,15 +338,38 @@ class NFLGameModel:
                     if pos == "QB":
                         if cls_status in ("OUT", "DOUBTFUL") and not qb_pen_applied:
                             is_long_ir = "injured reserve" in raw_status
-                            inj_adj_margin += sign * (2.2 if is_long_ir else 4.5)
+                            qb_pen = 2.2 if is_long_ir else 4.5
+                            inj_adj_margin += sign * qb_pen
                             qb_pen_applied = True
                             status_text = (
                                 "on injured reserve"
                                 if is_long_ir
                                 else ("doubtful to play" if cls_status == "DOUBTFUL" else "out")
                             )
-                            drivers.append(
+                            qb_txt = (
                                 f"{team_code} quarterback {pname} is {status_text}, which weakens their offensive outlook."
+                            )
+                            qb_clause = f"{team_code} quarterback {pname} being {status_text}"
+                            drivers.append(qb_txt)
+                            # Hurts team_code's side (supports opponent) and lowers total scoring
+                            opp_side = "AWAY" if team_code == h else "HOME"
+                            factors.append(
+                                ReasonFactor(
+                                    text=qb_txt,
+                                    clause=qb_clause,
+                                    supports=opp_side,
+                                    scope="SIDE",
+                                    weight=qb_pen,
+                                )
+                            )
+                            factors.append(
+                                ReasonFactor(
+                                    text=qb_txt,
+                                    clause=qb_clause,
+                                    supports="UNDER",
+                                    scope="TOTAL",
+                                    weight=2.0 if is_long_ir else 3.2,
+                                )
                             )
                         elif cls_status == "QUESTIONABLE":
                             injury_clarity = min(injury_clarity, 0.65)
@@ -476,10 +504,10 @@ class NFLGameModel:
             )
             proj_h = 0.5 * (exp_total + exp_margin)
             proj_a = 0.5 * (exp_total - exp_margin)
-            drivers.insert(
-                0,
-                f"Live ({detail}): {a} {int(a_sc)}, {h} {int(h_sc)}{poss_note}, with a projected final of {h} {proj_h:.1f} to {a} {proj_a:.1f}.",
+            live_summary = (
+                f"Live ({detail}): {a} {int(a_sc)}, {h} {int(h_sc)}{poss_note}, with a projected final of {h} {proj_h:.1f} to {a} {proj_a:.1f}."
             )
+            drivers.insert(0, live_summary)
         else:
             exp_margin = pre_exp_margin
             exp_total = pre_exp_total
@@ -499,69 +527,129 @@ class NFLGameModel:
                 float(1.0 - norm.cdf(eff_total, loc=exp_total, scale=self.total_std))
             )
 
-        # Build concise human-readable model drivers
+        # Build concise human-readable model drivers & directional factors
         elo_pts = (hs["elo"] - as_["elo"]) / 25.0
         if abs(elo_pts) >= 1.5:
             leader = h if elo_pts > 0 else a
-            drivers.append(
-                f"{leader} holds a {abs(elo_pts):.1f}-point overall team strength advantage."
+            side_sup = "HOME" if elo_pts > 0 else "AWAY"
+            txt = f"{leader} holds a {abs(elo_pts):.1f}-point overall team strength advantage."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"{leader} holding a {abs(elo_pts):.1f}-point overall team strength advantage",
+                    supports=side_sup,
+                    scope="SIDE",
+                    weight=min(5.0, abs(elo_pts)),
+                )
             )
         adj_diff = hs["adj_margin"] - as_["adj_margin"]
         if abs(adj_diff) >= 1.8:
             leader = h if adj_diff > 0 else a
-            drivers.append(
-                f"{leader} has outperformed opponents by {abs(adj_diff):.1f} more points per game recently."
+            side_sup = "HOME" if adj_diff > 0 else "AWAY"
+            txt = f"{leader} has outperformed opponents by {abs(adj_diff):.1f} more points per game recently."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"{leader} outperforming opponents by {abs(adj_diff):.1f} more points per game recently",
+                    supports=side_sup,
+                    scope="SIDE",
+                    weight=min(4.5, abs(adj_diff) * 0.9),
+                )
             )
         if abs(rest_diff) >= 2:
             rested = h if rest_diff > 0 else a
+            side_sup = "HOME" if rest_diff > 0 else "AWAY"
             rest_days = int(abs(rest_diff))
             day_word = "day" if rest_days == 1 else "days"
-            drivers.append(
-                f"{rested} enters this matchup with {rest_days} extra {day_word} of rest."
+            txt = f"{rested} enters this matchup with {rest_days} extra {day_word} of rest."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"{rested} entering with {rest_days} extra {day_word} of rest",
+                    supports=side_sup,
+                    scope="SIDE",
+                    weight=1.8,
+                )
             )
         if not is_indoor:
             wx_driver = ""
+            wx_clause = ""
+            wx_weight = 2.0
             if has_snow:
                 wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
                 wx_driver = (
                     f"Outdoor snow ({eff_temp:.0f}°F{wind_part}) should hurt footing and passing, pulling total scoring down."
                 )
+                wx_clause = f"outdoor snow ({eff_temp:.0f}°F{wind_part}) tending to suppress scoring"
+                wx_weight = 4.2
             elif has_rain:
                 wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
                 wx_driver = (
                     f"Outdoor rain ({eff_temp:.0f}°F{wind_part}) makes ball security and passing tougher, pointing toward lower scoring."
                 )
+                wx_clause = f"outdoor rain ({eff_temp:.0f}°F{wind_part}) tending to suppress scoring"
+                wx_weight = 3.6
             elif likely_precip:
                 wind_part = f" with {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
                 wx_driver = (
                     f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_part}) could dampen passing and scoring."
                 )
+                wx_clause = f"a {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_part})"
+                wx_weight = 2.5
             elif eff_wind >= 15.0:
                 cold_part = f" and {eff_temp:.0f}°F temperatures" if eff_temp <= 38.0 else ""
                 wx_driver = (
                     f"Strong {eff_wind:.0f} mph outdoor winds{cold_part} should make passing tougher and keep scoring lower."
                 )
+                wx_clause = f"strong {eff_wind:.0f} mph outdoor winds{cold_part}"
+                wx_weight = 3.5
             elif eff_wind >= 12.0:
                 wx_driver = (
                     f"Breezy {eff_wind:.0f} mph outdoor winds could modestly limit deep passing."
                 )
+                wx_clause = f"breezy {eff_wind:.0f} mph outdoor winds"
+                wx_weight = 1.8
             elif eff_temp <= 32.0:
                 wx_driver = (
                     f"Freezing {eff_temp:.0f}°F outdoor temperatures typically tighten offenses and keep scoring lower."
                 )
+                wx_clause = f"freezing {eff_temp:.0f}°F outdoor temperatures"
+                wx_weight = 2.8
             elif eff_temp <= 38.0:
                 wx_driver = (
                     f"Cold {eff_temp:.0f}°F outdoor conditions could slightly dampen passing efficiency."
                 )
+                wx_clause = f"cold {eff_temp:.0f}°F outdoor conditions"
+                wx_weight = 1.6
             if wx_driver:
+                factors.append(
+                    ReasonFactor(
+                        text=wx_driver,
+                        clause=wx_clause,
+                        supports="UNDER",
+                        scope="TOTAL",
+                        weight=wx_weight,
+                    )
+                )
                 # Surface severe outdoor weather prominently so game totals include it
                 if has_snow or has_rain or eff_wind >= 15.0 or eff_temp <= 32.0:
                     drivers.insert(1 if is_live else 0, wx_driver)
                 else:
                     drivers.append(wx_driver)
         if is_indoor:
-            drivers.append(
-                "Playing indoors removes weather factors and tends to help offenses score."
+            dome_txt = "Playing indoors removes weather factors and tends to help offenses score."
+            drivers.append(dome_txt)
+            factors.append(
+                ReasonFactor(
+                    text=dome_txt,
+                    clause="playing indoors without weather issues",
+                    supports="OVER",
+                    scope="TOTAL",
+                    weight=1.7,
+                )
             )
         if not drivers:
             drivers.append(
@@ -581,6 +669,8 @@ class NFLGameModel:
             drivers=drivers[:4],
             injury_clarity=injury_clarity,
             is_live=is_live,
+            factors=factors,
+            live_summary=live_summary,
         )
 
     def save(self, path: Path | None = None) -> Path:

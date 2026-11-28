@@ -21,6 +21,7 @@ from src.models import atomic_joblib_dump
 from src.config import get_settings
 from src.data.espn_client import classify_injury_status
 from src.engine.dk_math import clamp_prob, inv_logit, logit, normalize_player_name
+from src.engine.reasoning import ReasonFactor
 
 
 @dataclass
@@ -38,6 +39,8 @@ class NBAGamePrediction:
     drivers: list[str]
     injury_clarity: float
     is_live: bool = False
+    factors: list[ReasonFactor] | None = None
+    live_summary: str = ""
 
 
 class NBAGameModel:
@@ -345,6 +348,8 @@ class NBAGameModel:
         matchup_pace = 0.5 * (float(hs["pace"]) + float(as_["pace"]))
 
         drivers: list[str] = []
+        factors: list[ReasonFactor] = []
+        live_summary = ""
         inj_margin_adj = 0.0
         injury_clarity = 1.0
 
@@ -362,13 +367,31 @@ class NBAGameModel:
                     if cls_status in ("OUT", "DOUBTFUL"):
                         if impact >= 1.5 and team_pen < 6.5:
                             if cls_status == "DOUBTFUL":
-                                drivers.append(
-                                    f"{team_code} key player {pname} is doubtful to play."
-                                )
+                                inj_txt = f"{team_code} key player {pname} is doubtful to play."
+                                inj_clause = f"{team_code} key player {pname} being doubtful to play"
                             else:
-                                drivers.append(
-                                    f"{team_code} is playing without key player {pname}."
+                                inj_txt = f"{team_code} is playing without key player {pname}."
+                                inj_clause = f"{team_code} missing key player {pname}"
+                            drivers.append(inj_txt)
+                            opp_side = "AWAY" if team_code == h else "HOME"
+                            factors.append(
+                                ReasonFactor(
+                                    text=inj_txt,
+                                    clause=inj_clause,
+                                    supports=opp_side,
+                                    scope="SIDE",
+                                    weight=min(5.0, impact + 1.5),
                                 )
+                            )
+                            factors.append(
+                                ReasonFactor(
+                                    text=inj_txt,
+                                    clause=inj_clause,
+                                    supports="UNDER",
+                                    scope="TOTAL",
+                                    weight=min(3.5, impact),
+                                )
+                            )
                         team_pen = min(7.0, team_pen + impact)
                     elif cls_status == "QUESTIONABLE" and impact >= 2.2:
                         injury_clarity = min(injury_clarity, 0.72)
@@ -480,10 +503,10 @@ class NBAGameModel:
             detail = str(live_state.get("status_detail") or f"{rem_mins:.0f} minutes left")
             proj_h = 0.5 * (exp_total + exp_margin)
             proj_a = 0.5 * (exp_total - exp_margin)
-            drivers.insert(
-                0,
-                f"Live ({detail}): {a} {int(a_sc)}, {h} {int(h_sc)}, with a projected final of {h} {proj_h:.1f} to {a} {proj_a:.1f}.",
+            live_summary = (
+                f"Live ({detail}): {a} {int(a_sc)}, {h} {int(h_sc)}, with a projected final of {h} {proj_h:.1f} to {a} {proj_a:.1f}."
             )
+            drivers.insert(0, live_summary)
         else:
             exp_margin = pre_exp_margin
             exp_total = pre_exp_total
@@ -518,26 +541,85 @@ class NBAGameModel:
         net_diff = hs["net_rtg"] - as_["net_rtg"]
         if abs(net_diff) >= 2.0:
             leader = h if net_diff > 0 else a
-            drivers.append(
-                f"{leader} holds a {abs(net_diff):.1f}-point advantage in overall team efficiency."
+            side_sup = "HOME" if net_diff > 0 else "AWAY"
+            txt = f"{leader} holds a {abs(net_diff):.1f}-point advantage in overall team efficiency."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"{leader} holding a {abs(net_diff):.1f}-point advantage in overall team efficiency",
+                    supports=side_sup,
+                    scope="SIDE",
+                    weight=min(5.0, abs(net_diff) * 0.7),
+                )
             )
         if a_b2b and not h_b2b:
-            drivers.append(f"{a} is playing the second night of a back-to-back on the road.")
+            txt = f"{a} is playing the second night of a back-to-back on the road."
+            clause = f"{a} playing the second night of a back-to-back on the road"
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(text=txt, clause=clause, supports="HOME", scope="SIDE", weight=2.4)
+            )
+            factors.append(
+                ReasonFactor(text=txt, clause=clause, supports="UNDER", scope="TOTAL", weight=1.5)
+            )
         elif h_b2b and not a_b2b:
-            drivers.append(f"{h} is playing on the second night of a back-to-back.")
+            txt = f"{h} is playing on the second night of a back-to-back."
+            clause = f"{h} playing on the second night of a back-to-back"
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(text=txt, clause=clause, supports="AWAY", scope="SIDE", weight=2.2)
+            )
+            factors.append(
+                ReasonFactor(text=txt, clause=clause, supports="UNDER", scope="TOTAL", weight=1.5)
+            )
         if h in ("DEN", "UTA"):
-            drivers.append(f"{h} benefits from a strong high-altitude home-court advantage.")
+            txt = f"{h} benefits from a strong high-altitude home-court advantage."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"{h}'s high-altitude home-court advantage",
+                    supports="HOME",
+                    scope="SIDE",
+                    weight=2.0,
+                )
+            )
         if matchup_pace >= 101.5:
-            drivers.append(
-                f"This matchup is expected to be fast-paced at about {matchup_pace:.1f} possessions per game."
+            txt = f"This matchup is expected to be fast-paced at about {matchup_pace:.1f} possessions per game."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"a fast expected pace of about {matchup_pace:.1f} possessions per game",
+                    supports="OVER",
+                    scope="TOTAL",
+                    weight=2.8,
+                )
             )
         elif matchup_pace <= 96.5:
-            drivers.append(
-                f"This matchup is expected to be slow-paced at about {matchup_pace:.1f} possessions per game."
+            txt = f"This matchup is expected to be slow-paced at about {matchup_pace:.1f} possessions per game."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"a slow expected pace of about {matchup_pace:.1f} possessions per game",
+                    supports="UNDER",
+                    scope="TOTAL",
+                    weight=2.8,
+                )
             )
         else:
-            drivers.append(
-                f"This matchup is expected to run at a steady pace of about {matchup_pace:.1f} possessions per game."
+            txt = f"This matchup is expected to run at a steady pace of about {matchup_pace:.1f} possessions per game."
+            drivers.append(txt)
+            factors.append(
+                ReasonFactor(
+                    text=txt,
+                    clause=f"a steady expected pace of about {matchup_pace:.1f} possessions per game",
+                    supports="NEUTRAL",
+                    scope="TOTAL",
+                    weight=0.5,
+                )
             )
 
         return NBAGamePrediction(
@@ -554,6 +636,8 @@ class NBAGameModel:
             drivers=drivers[:4],
             injury_clarity=injury_clarity,
             is_live=is_live,
+            factors=factors,
+            live_summary=live_summary,
         )
 
     def save(self, path: Path | None = None) -> Path:
