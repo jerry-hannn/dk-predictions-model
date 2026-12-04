@@ -22,6 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from src.backtest.sportsbook_backtest import run_sportsbook_backtest
 from src.backtest.walk_forward import run_walk_forward_backtest
 from src.config import PROJECT_ROOT, get_settings, update_env_settings
+from src.data.espn_client import validate_iso_date
 from src.engine.recommender import ModelHub
 from src.storage.db import Database
 
@@ -120,6 +121,17 @@ def _validate_american_odds(value: Optional[float]) -> Optional[float]:
     return value
 
 
+def _validate_optional_date(value: Optional[str]) -> Optional[str]:
+    return validate_iso_date(value)
+
+
+def _parse_date_param(date: Optional[str]) -> Optional[str]:
+    try:
+        return validate_iso_date(date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class AuthLoginRequest(BaseModel):
     passcode: str = Field(..., min_length=1)
 
@@ -201,6 +213,8 @@ class LineOverrideRequest(BaseModel):
     min_win_prob: Optional[float] = Field(None, ge=0.50, le=0.95)
     min_net_edge: Optional[float] = Field(None, ge=-0.20, le=0.30)
     live_props: bool = True
+
+    _check_date = field_validator("date")(_validate_optional_date)
 
 
 class CreateTradeRequest(BaseModel):
@@ -319,6 +333,8 @@ class ParlaySuggestRequest(BaseModel):
     bankroll: Optional[float] = Field(None, gt=0.0)
     live_props: bool = True
     legs_pool: Optional[list[ParlayLegPayload]] = None
+
+    _check_date = field_validator("date")(_validate_optional_date)
 
 
 @app.get("/healthz")
@@ -506,13 +522,14 @@ def get_picks(
     fresh: bool = Query(False),
     live_props: bool = Query(True),
 ) -> dict[str, Any]:
+    clean_date = _parse_date_param(date)
     hub = _get_hub()
     eff_bankroll = bankroll if bankroll is not None else hub.settings.bankroll
     all_candidates = hub.generate_picks(
         sport=sport,
         market_filter=market,
         mode=mode,
-        target_date=date,
+        target_date=clean_date,
         min_win_prob=min_prob,
         min_net_edge=min_edge,
         fee_per_contract=fee,
@@ -533,9 +550,11 @@ def get_picks(
     )
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "slate_date": clean_date,
         "count": len(picks),
         "total_candidates": len(all_candidates),
         "games_count": len({c["event_id"] for c in all_candidates}),
+        "completed_games_count": sum(hub._last_completed_events_count.values()),
         "live_count": sum(1 for p in picks if p.get("game_state") == "LIVE"),
         "high_confidence_count": sum(1 for p in picks if p["confidence_tier"] in ("A+", "A")),
         "odds_api_connected": bool(hub.settings.the_odds_api_key),
@@ -566,6 +585,7 @@ def get_sportsbook_slate(
     live_props: bool = Query(True),
 ) -> dict[str, Any]:
     """Traditional DraftKings & FanDuel slate: +EV line shopping, arbitrage, middles, promos, & steam lag."""
+    clean_date = _parse_date_param(date)
     hub = _get_hub()
     eff_bankroll = bankroll if bankroll is not None else hub.settings.bankroll
     slate = hub.generate_sportsbook_slate(
@@ -573,7 +593,7 @@ def get_sportsbook_slate(
         market_filter=market,
         mode=mode,
         book_filter=book,
-        target_date=date,
+        target_date=clean_date,
         min_ev=min_ev,
         min_prob=min_prob,
         bankroll=eff_bankroll,
@@ -785,8 +805,9 @@ def refresh_live_endpoint(
     date: Optional[str] = Query(None),
 ) -> dict[str, Any]:
     """Fast live refresh of ESPN scoreboards, live box scores, injuries, and Odds API lines."""
+    clean_date = _parse_date_param(date)
     hub = _get_hub()
-    return {"refreshed": hub.refresh_live_feeds(sport=sport, target_date=date)}
+    return {"refreshed": hub.refresh_live_feeds(sport=sport, target_date=clean_date)}
 
 
 @app.post("/api/sync")
@@ -795,8 +816,9 @@ def sync_endpoint(
     date: Optional[str] = Query(None),
 ) -> dict[str, Any]:
     """Full historical schedule/log sync + model retraining."""
+    clean_date = _parse_date_param(date)
     hub = _get_hub()
-    sync_info = hub.sync_data(sport=sport, target_date=date, force=True)
+    sync_info = hub.sync_data(sport=sport, target_date=clean_date, force=True)
     train_info = hub.train_all(sport=sport)
     return {"synced": sync_info, "trained": train_info}
 

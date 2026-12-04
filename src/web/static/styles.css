@@ -590,6 +590,16 @@ body.has-parlay-bar .workspace {
   color: var(--text-muted);
 }
 
+.date-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.date-input-wrap input[type="date"] {
+  flex: 1 1 auto;
+}
+
 .range-wrap {
   display: inline-flex;
   align-items: center;
@@ -2554,6 +2564,7 @@ button[aria-busy="true"] {
     padding: 0.85rem;
   }
 
+  .advanced-filters .date-input-wrap,
   .advanced-filters input[type="date"],
   .advanced-filters .range-wrap,
   .advanced-filters .range-wrap input[type="range"] {

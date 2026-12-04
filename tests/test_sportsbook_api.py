@@ -683,7 +683,8 @@ def test_prop_book_merging_multiline_fanduel_and_no_fake_dk_fabrication(
     )
     monkeypatch.setattr(ESPNClient, "fetch_league_injuries", lambda self, sport, force_refresh=False: {})
     monkeypatch.setattr(ESPNClient, "fetch_slate_player_props", lambda self, sport, events, force_refresh=False: espn_dk_prop if sport.upper() == "NBA" else {})
-    monkeypatch.setattr(OddsClient, "fetch_game_odds", lambda self, sport, force_refresh=False, live_mode=False: [_sample_multi_book_odds_event()] if sport.upper() == "NBA" else [])
+    odds_evt = {**_sample_multi_book_odds_event(), "commence_time": soon_iso}
+    monkeypatch.setattr(OddsClient, "fetch_game_odds", lambda self, sport, force_refresh=False, live_mode=False: [odds_evt] if sport.upper() == "NBA" else [])
     monkeypatch.setattr(OddsClient, "fetch_event_player_props", lambda self, sport, eid, force_refresh=False, live_mode=False: parsed if sport.upper() == "NBA" else {})
 
     def _fake_nba_props(self, **kwargs):

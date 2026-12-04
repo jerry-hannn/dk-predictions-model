@@ -234,16 +234,23 @@ def devig_american_pair(
     return devig_shin(qa, qb)
 
 
-def _iso_age_seconds(iso_str: str | None) -> float | None:
+def _parse_utc_dt(iso_str: str | None) -> datetime | None:
     if not iso_str:
         return None
     try:
         dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return max(0.0, round((datetime.now(timezone.utc) - dt).total_seconds(), 1))
+        return dt.astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def _iso_age_seconds(iso_str: str | None) -> float | None:
+    dt = _parse_utc_dt(iso_str)
+    if dt is None:
+        return None
+    return max(0.0, round((datetime.now(timezone.utc) - dt).total_seconds(), 1))
 
 
 def _safe_american(val: Any) -> float | None:
@@ -620,24 +627,56 @@ class OddsClient:
 
     @staticmethod
     def find_matching_event(
-        odds_events: list[dict[str, Any]], home_team: str, away_team: str
+        odds_events: list[dict[str, Any]],
+        home_team: str,
+        away_team: str,
+        start_time: str | None = None,
     ) -> dict[str, Any] | None:
-        for ev in odds_events:
-            ev_h = str(ev.get("home_team", ""))
-            ev_a = str(ev.get("away_team", ""))
-            if _teams_match(home_team, ev_h) and _teams_match(away_team, ev_a):
-                return ev
-        return None
+        team_matches = [
+            ev
+            for ev in odds_events
+            if _teams_match(home_team, str(ev.get("home_team", "")))
+            and _teams_match(away_team, str(ev.get("away_team", "")))
+        ]
+        if not team_matches:
+            return None
+
+        target_dt = _parse_utc_dt(start_time)
+        if target_dt is None:
+            return team_matches[0]
+
+        max_diff_sec = 18.0 * 3600.0
+        best_timed: tuple[float, dict[str, Any]] | None = None
+        untimed_fallback: dict[str, Any] | None = None
+        for ev in team_matches:
+            ev_dt = _parse_utc_dt(ev.get("commence_time"))
+            if ev_dt is None:
+                if untimed_fallback is None:
+                    untimed_fallback = ev
+                continue
+            diff = abs((ev_dt - target_dt).total_seconds())
+            if diff <= max_diff_sec and (best_timed is None or diff < best_timed[0]):
+                best_timed = (diff, ev)
+
+        if best_timed is not None:
+            return best_timed[1]
+        return untimed_fallback
 
     @classmethod
     def extract_consensus(
-        cls, odds_events: list[dict[str, Any]], home_team: str, away_team: str
+        cls,
+        odds_events: list[dict[str, Any]],
+        home_team: str,
+        away_team: str,
+        start_time: str | None = None,
     ) -> dict[str, Any] | None:
         """
         Compute sharpness-weighted de-vigged h2h, spread, and total consensus AND extract
         exact DraftKings & FanDuel lines/prices, sharp-only consensus, book dispersion, and freshness.
         """
-        matched = cls.find_matching_event(odds_events, home_team, away_team)
+        matched = cls.find_matching_event(
+            odds_events, home_team, away_team, start_time=start_time
+        )
         if matched is None:
             return None
 

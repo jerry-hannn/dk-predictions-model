@@ -26,6 +26,53 @@ SPORT_PATHS = {
     "NBA": ("basketball", "nba"),
 }
 
+SPORTS_DAY_TZ = ZoneInfo("America/New_York")
+SPORTS_DAY_CUTOFF_HOURS = 4
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def validate_iso_date(date_str: str | None) -> str | None:
+    """Validate and normalize an optional YYYY-MM-DD slate date string."""
+    if date_str is None:
+        return None
+    cleaned = str(date_str).strip()
+    if not cleaned:
+        return None
+    if not _ISO_DATE_RE.match(cleaned):
+        raise ValueError("Invalid date format. Expected YYYY-MM-DD (e.g. 2026-12-04).")
+    try:
+        dt = datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid calendar date. Expected YYYY-MM-DD (e.g. 2026-12-04)."
+        ) from exc
+    if not (2000 <= dt.year <= 2100):
+        raise ValueError("Date year must be between 2000 and 2100.")
+    return dt.strftime("%Y-%m-%d")
+
+
+def current_sports_day(now: datetime | None = None) -> str:
+    """Return the current US Eastern sports day (4 AM ET rollover) as YYYY-MM-DD."""
+    ref = now.astimezone(SPORTS_DAY_TZ) if now is not None else datetime.now(SPORTS_DAY_TZ)
+    return (ref - timedelta(hours=SPORTS_DAY_CUTOFF_HOURS)).strftime("%Y-%m-%d")
+
+
+def sports_day_for_iso(iso_str: str | None) -> str | None:
+    """Map an ISO-8601 game start timestamp (typically UTC) to its US Eastern sports day."""
+    raw = str(iso_str or "").strip()
+    if not raw:
+        return None
+    if _ISO_DATE_RE.match(raw):
+        return raw
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw[:10] if _ISO_DATE_RE.match(raw[:10]) else None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    et_shifted = dt.astimezone(SPORTS_DAY_TZ) - timedelta(hours=SPORTS_DAY_CUTOFF_HOURS)
+    return et_shifted.strftime("%Y-%m-%d")
+
 ESPN_PROP_TYPE_MAP_NBA = {
     "1": "points",
     "2": "assists",
@@ -364,6 +411,7 @@ class ESPNClient:
 
     def __init__(self, db: Database | None = None) -> None:
         self.db = db or Database()
+        self.last_scoreboard_offline: dict[str, bool] = {}
 
     def fetch_scoreboard(
         self,
@@ -377,16 +425,17 @@ class ESPNClient:
         """
         sport_u = sport.upper()
         sp, lg = SPORT_PATHS[sport_u]
+        clean_date = validate_iso_date(target_date)
 
         dates_to_check: list[str | None]
-        if sport_u == "NFL" and target_date is None:
+        if sport_u == "NFL" and clean_date is None:
             dates_to_check = [None]
-        elif target_date:
-            dt = datetime.strptime(target_date, "%Y-%m-%d")
+        elif clean_date:
+            dt = datetime.strptime(clean_date, "%Y-%m-%d")
             dates_to_check = [dt.strftime("%Y%m%d")]
         else:
             # Anchor to US Eastern sports day (-4h so late West Coast games stay on tonight's slate)
-            now_sports = datetime.now(ZoneInfo("America/New_York")) - timedelta(hours=4)
+            now_sports = datetime.now(SPORTS_DAY_TZ) - timedelta(hours=SPORTS_DAY_CUTOFF_HOURS)
             dates_to_check = [
                 (now_sports + timedelta(days=offset)).strftime("%Y%m%d")
                 for offset in (0, 1, 2)
@@ -430,6 +479,8 @@ class ESPNClient:
         else:
             payloads = [_load_date(d) for d in dates_to_check]
 
+        self.last_scoreboard_offline[sport_u] = all(p is None for p in payloads)
+
         for payload in payloads:
             if not payload:
                 continue
@@ -446,6 +497,12 @@ class ESPNClient:
                     # One malformed event must not drop the entire slate
                     parsed = None
                 if parsed is not None:
+                    # Strictly enforce target_date in US sports-day timezone so ESPN week/UTC
+                    # rollover events from adjacent days never bleed into a single-day filter.
+                    if clean_date is not None:
+                        ev_day = sports_day_for_iso(parsed.get("start_time"))
+                        if ev_day is not None and ev_day != clean_date:
+                            continue
                     seen_ids.add(ev_id)
                     normalized_events.append(parsed)
 

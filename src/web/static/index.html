@@ -173,7 +173,7 @@
           <input id="filter-search" class="search-input" type="search" placeholder="Search team or player..." aria-label="Search team or player">
 
           <button type="button" id="toggle-filters-btn" class="btn btn-secondary" aria-expanded="false" aria-controls="filters-form">
-            Filters
+            Filters <span id="active-date-badge" class="tab-count" hidden></span>
           </button>
 
           <div class="segmented" role="group" aria-label="Display density">
@@ -186,7 +186,10 @@
       <form id="filters-form" class="advanced-filters" hidden>
         <div class="field-inline">
           <label for="filter-date">Slate Date</label>
-          <input id="filter-date" type="date">
+          <div class="date-input-wrap">
+            <input id="filter-date" type="date" min="2000-01-01" max="2100-12-31">
+            <button type="button" id="clear-date-btn" class="btn btn-ghost btn-sm" title="Clear date filter (show upcoming slate)" aria-label="Clear slate date filter" hidden>Clear</button>
+          </div>
         </div>
 
         <div class="field-inline">

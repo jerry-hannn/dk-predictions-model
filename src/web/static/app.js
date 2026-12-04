@@ -26,6 +26,7 @@ const state = {
   sbSlate: null,
   totalCandidates: 0,
   gamesCount: 0,
+  completedGamesCount: 0,
   trades: [],
   lastLedgerSummary: null,
   lastCalcEval: null,
@@ -910,7 +911,79 @@ document.getElementById('filter-min-edge').addEventListener('input', (e) => {
   document.getElementById('min-edge-val').textContent = `+${parseFloat(e.target.value).toFixed(1)}%`;
 });
 
-['filter-date', 'filter-min-prob', 'filter-min-edge', 'filter-show-all', 'filter-live-props'].forEach((id) => {
+function isValidFilterDate(val) {
+  if (!val || typeof val !== 'string') return false;
+  const m = val.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, mo - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d;
+}
+
+function getActiveDateFilter() {
+  const el = document.getElementById('filter-date');
+  const raw = el ? el.value.trim() : '';
+  return isValidFilterDate(raw) ? raw : '';
+}
+
+function formatSlateDateLabel(isoDate, { compact = false } = {}) {
+  if (!isValidFilterDate(isoDate)) return '';
+  const [y, mo, d] = isoDate.split('-').map(Number);
+  const dt = new Date(y, mo - 1, d);
+  return compact
+    ? dt.toLocaleDateString([], { month: 'short', day: 'numeric' })
+    : dt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function syncDateFilterUI() {
+  const activeDate = getActiveDateFilter();
+  const clearBtn = document.getElementById('clear-date-btn');
+  if (clearBtn) clearBtn.hidden = !activeDate;
+  const badge = document.getElementById('active-date-badge');
+  if (badge) {
+    badge.textContent = activeDate ? formatSlateDateLabel(activeDate, { compact: true }) : '';
+    badge.hidden = !activeDate;
+  }
+}
+
+function clearDateFilter() {
+  const el = document.getElementById('filter-date');
+  if (dateDebounceTimer) {
+    clearTimeout(dateDebounceTimer);
+    dateDebounceTimer = null;
+  }
+  if (el) el.value = '';
+  syncDateFilterUI();
+  loadPicks();
+}
+
+let dateDebounceTimer = null;
+document.getElementById('filter-date').addEventListener('change', (e) => {
+  const raw = (e.target.value || '').trim();
+  if (dateDebounceTimer) clearTimeout(dateDebounceTimer);
+  if (!raw) {
+    syncDateFilterUI();
+    loadPicks();
+    return;
+  }
+  // Ignore intermediate browser partial-year values (e.g. 0002-12-04 while typing 2026).
+  if (!isValidFilterDate(raw)) return;
+  syncDateFilterUI();
+  dateDebounceTimer = setTimeout(() => {
+    dateDebounceTimer = null;
+    loadPicks();
+  }, 250);
+});
+
+const clearDateBtnEl = document.getElementById('clear-date-btn');
+if (clearDateBtnEl) {
+  clearDateBtnEl.addEventListener('click', clearDateFilter);
+}
+
+['filter-min-prob', 'filter-min-edge', 'filter-show-all', 'filter-live-props'].forEach((id) => {
   document.getElementById(id).addEventListener('change', () => loadPicks());
 });
 document.getElementById('auto-refresh-live').addEventListener('change', syncAutoRefreshTimer);
@@ -944,6 +1017,8 @@ function updateSlateMetaBar() {
   const txt = document.getElementById('slate-meta-text');
   const btn = document.getElementById('quick-toggle-pass-btn');
   const showAll = document.getElementById('filter-show-all').checked;
+  const activeDate = getActiveDateFilter();
+  const dateScope = activeDate ? `on ${formatSlateDateLabel(activeDate)}` : 'upcoming';
 
   if (!state.totalCandidates && !state.picks.length) {
     bar.hidden = true;
@@ -952,6 +1027,9 @@ function updateSlateMetaBar() {
 
   bar.hidden = false;
   const gamesWord = state.gamesCount === 1 ? 'game' : 'games';
+  const gamesPhrase = activeDate
+    ? `${state.gamesCount} ${gamesWord} ${dateScope}`
+    : `${state.gamesCount} upcoming ${gamesWord}`;
   let propNote = '';
   if (state.traditionalMode && state.sbSlate && state.sbSlate.prop_diagnostics && state.market !== 'game') {
     const pd = state.sbSlate.prop_diagnostics;
@@ -963,12 +1041,12 @@ function updateSlateMetaBar() {
   }
   if (showAll) {
     const actionCount = state.picks.filter((p) => p.confidence_tier !== 'PASS').length;
-    txt.textContent = `Showing all ${state.picks.length} priced lines (${actionCount} conviction) across ${state.gamesCount} upcoming ${gamesWord}${propNote}`;
+    txt.textContent = `Showing all ${state.picks.length} priced lines (${actionCount} conviction) across ${gamesPhrase}${propNote}`;
     btn.textContent = 'Hide PASS lines';
     btn.hidden = false;
   } else {
     const pickWord = state.picks.length === 1 ? 'play' : 'plays';
-    txt.textContent = `Showing ${state.picks.length} conviction ${pickWord} of ${state.totalCandidates} priced lines across ${state.gamesCount} upcoming ${gamesWord}${propNote}`;
+    txt.textContent = `Showing ${state.picks.length} conviction ${pickWord} of ${state.totalCandidates} priced lines across ${gamesPhrase}${propNote}`;
     btn.textContent = `Show all ${state.totalCandidates} lines`;
     btn.hidden = state.totalCandidates <= state.picks.length;
   }
@@ -991,7 +1069,8 @@ async function loadPicks() {
   const minEdge = parseFloat(document.getElementById('filter-min-edge').value) / 100;
   const showAll = document.getElementById('filter-show-all').checked;
   const liveProps = document.getElementById('filter-live-props').checked;
-  const dateVal = document.getElementById('filter-date').value;
+  const dateVal = getActiveDateFilter();
+  syncDateFilterUI();
 
   // Cancel any older in-flight slate request so a slow stale response can't overwrite newer filters.
   if (picksAbortCtrl) picksAbortCtrl.abort();
@@ -1038,6 +1117,7 @@ async function loadPicks() {
       state.picks = data.picks || [];
       state.totalCandidates = Number(data.total_candidates ?? state.picks.length);
       state.gamesCount = Number(data.games_count ?? 0);
+      state.completedGamesCount = Number(data.completed_games_count ?? 0);
 
       const showFdNotice = !data.has_fanduel_odds && !data.odds_api_connected;
       document.getElementById('sb-fanduel-notice').hidden = !showFdNotice;
@@ -1074,6 +1154,7 @@ async function loadPicks() {
     state.picks = data.picks || [];
     state.totalCandidates = Number(data.total_candidates ?? state.picks.length);
     state.gamesCount = Number(data.games_count ?? 0);
+    state.completedGamesCount = Number(data.completed_games_count ?? 0);
     if (data.odds_quota) {
       updateOddsApiPill(Boolean(data.odds_api_connected), Number(state.serverConfig.sharp_events_cached || 0), data.odds_quota);
     }
@@ -1370,7 +1451,7 @@ async function applyCardLineOverride(idx, { reset = false, includePriceSide = fa
   const minProb = parseFloat(document.getElementById('filter-min-prob').value) / 100;
   const minEdge = parseFloat(document.getElementById('filter-min-edge').value) / 100;
   const liveProps = document.getElementById('filter-live-props').checked;
-  const dateVal = document.getElementById('filter-date').value;
+  const dateVal = getActiveDateFilter();
 
   const payload = {
     override_key: pick.override_key,
@@ -1509,6 +1590,11 @@ function bindPicksDelegation(container) {
     if (resetBtn && container.contains(resetBtn)) {
       const idx = parseInt(resetBtn.dataset.resetIdx, 10);
       withBusy(resetBtn, () => applyCardLineOverride(idx, { reset: true }));
+      return;
+    }
+    const clearDateAction = e.target.closest('.clear-date-action');
+    if (clearDateAction && container.contains(clearDateAction)) {
+      clearDateFilter();
     }
   });
 
@@ -1670,15 +1756,42 @@ function renderPicks() {
   const tbody = document.getElementById('picks-table-tbody');
 
   if (!rows.length) {
-    const hint = state.searchQuery
-      ? `No lines matching "${state.searchQuery}". Clear the search box to see all active lines.`
-      : state.mode === 'live'
-        ? 'No live in-play games currently clear your edge filter. Switch timing to "All" or click Refresh.'
-        : 'Open "Filters" to lower thresholds, enable "Show PASS lines", or click Refresh to pull latest lines.';
+    const activeDate = getActiveDateFilter();
+    const dateLabel = activeDate ? formatSlateDateLabel(activeDate) : '';
+    const sportLabel = state.sport === 'all' ? 'NFL or NBA' : state.sport.toUpperCase();
+    let title = 'No matching lines';
+    let hint = '';
+    let showClearDate = false;
 
-    const emptyHtml = `<div class="empty-state"><h3>No matching lines</h3><p>${escapeHtml(hint)}</p></div>`;
-    grid.innerHTML = emptyHtml;
-    tbody.innerHTML = `<tr><td colspan="10" class="table-empty">${escapeHtml(hint)}</td></tr>`;
+    if (state.searchQuery) {
+      hint = `No lines matching "${state.searchQuery}". Clear the search box to see all active lines.`;
+    } else if (activeDate && state.gamesCount === 0 && state.completedGamesCount > 0) {
+      const gw = state.completedGamesCount === 1 ? 'game' : 'games';
+      title = `Slate completed for ${dateLabel}`;
+      hint = `All ${state.completedGamesCount} ${sportLabel} ${gw} on ${dateLabel} have already finished. Clear the Slate Date filter or choose an upcoming date.`;
+      showClearDate = true;
+    } else if (activeDate && state.gamesCount === 0) {
+      title = `No ${sportLabel} games on ${dateLabel}`;
+      hint = `No upcoming or live ${sportLabel} games are scheduled on ${dateLabel}. Clear the Slate Date filter or pick another day.`;
+      showClearDate = true;
+    } else if (state.mode === 'live') {
+      hint = 'No live in-play games currently clear your edge filter. Switch timing to "All" or click Refresh.';
+    } else if (activeDate) {
+      hint = `No lines on ${dateLabel} cleared your edge filter. Enable "Show PASS lines", lower thresholds, or clear the Slate Date filter.`;
+      showClearDate = true;
+    } else {
+      hint = 'Open "Filters" to lower thresholds, enable "Show PASS lines", or click Refresh to pull latest lines.';
+    }
+
+    const actionHtml = showClearDate
+      ? '<div style="margin-top:0.75rem;"><button type="button" class="btn btn-secondary btn-sm clear-date-action">Show upcoming slate</button></div>'
+      : '';
+    const inlineActionHtml = showClearDate
+      ? ' <button type="button" class="link-btn clear-date-action">Show upcoming slate</button>'
+      : '';
+
+    grid.innerHTML = `<div class="empty-state"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(hint)}</p>${actionHtml}</div>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="table-empty">${escapeHtml(hint)}${inlineActionHtml}</td></tr>`;
     return;
   }
 
@@ -3172,7 +3285,7 @@ async function refreshLiveLines(silent = false) {
   if (btn.disabled) return;
   const icon = document.getElementById('refresh-icon');
   const label = document.getElementById('refresh-btn-label');
-  const dateVal = document.getElementById('filter-date').value;
+  const dateVal = getActiveDateFilter();
   const qs = new URLSearchParams({ sport: state.sport });
   if (dateVal) qs.set('date', dateVal);
 
@@ -3950,6 +4063,7 @@ async function generateParlaySuggestions() {
     sport: state.sport,
     market: state.market,
     timing_mode: state.mode,
+    date: getActiveDateFilter() || null,
     bankroll: getBankroll(),
     pricing_structure: state.parlay.pricingStructure,
     fee_per_contract: getFee(),

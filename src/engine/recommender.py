@@ -14,7 +14,13 @@ import joblib
 from scipy.stats import norm, t as student_t
 
 from src.config import PROJECT_ROOT, Settings, get_settings
-from src.data.espn_client import ESPNClient, classify_injury_status
+from src.data.espn_client import (
+    ESPNClient,
+    classify_injury_status,
+    current_sports_day,
+    sports_day_for_iso,
+    validate_iso_date,
+)
 from src.data.nba_loader import NBALoader, is_csv_stale
 from src.data.nfl_loader import NFLLoader
 from src.data.odds_client import OddsClient, devig_american_pair
@@ -367,6 +373,7 @@ class ModelHub:
         self.nfl_model: NFLGameModel | None = None
         self.nba_model: NBAGameModel | None = None
         self.props_engine: PlayerPropsEngine | None = None
+        self._last_completed_events_count: dict[str, int] = {}
 
     @property
     def props_path(self) -> Path:
@@ -609,8 +616,12 @@ class ModelHub:
         """
         sport_u = sport.upper()
         mode_l = mode.lower()
+        clean_date = validate_iso_date(target_date)
         events = self.espn.fetch_scoreboard(
-            sport_u, target_date=target_date, force_refresh=force_refresh
+            sport_u, target_date=clean_date, force_refresh=force_refresh
+        )
+        self._last_completed_events_count[sport_u] = sum(
+            1 for e in events if e.get("state") == "POST"
         )
 
         if mode_l == "live":
@@ -624,12 +635,31 @@ class ModelHub:
         if active or events:
             return active
 
+        # Only fall back to local archive/offline fixtures when ESPN was actually unreachable;
+        # a valid HTTP 200 with 0 games on a date is an empty slate, not an offline error.
+        is_offline = bool(
+            getattr(self.espn, "last_scoreboard_offline", {}).get(sport_u, False)
+        )
+        if not is_offline:
+            return []
+
         # Offline fallback slate (only when completely offline in 'all'/'pregame' mode)
         if sport_u == "NFL":
             sched = self.nfl_loader.load_schedules()
-            unplayed = sched[sched["home_score"].isna()].head(10)
-            if len(unplayed) == 0:
-                unplayed = sched.tail(8)
+            if clean_date is not None:
+                day_rows = sched[
+                    sched["gameday"].astype(str).str.slice(0, 10) == clean_date
+                ]
+                unplayed = day_rows[day_rows["home_score"].isna()]
+                completed_on_day = int(day_rows["home_score"].notna().sum())
+                if completed_on_day:
+                    self._last_completed_events_count[sport_u] = completed_on_day
+                if len(unplayed) == 0:
+                    return []
+            else:
+                unplayed = sched[sched["home_score"].isna()].head(10)
+                if len(unplayed) == 0:
+                    unplayed = sched.tail(8)
             out = []
             for _, r in unplayed.iterrows():
                 h, a = str(r["home_team"]).upper(), str(r["away_team"]).upper()
@@ -672,7 +702,10 @@ class ModelHub:
                 )
             return out
 
-        cur_date = target_date or datetime.now().strftime("%Y-%m-%d")
+        if clean_date is not None:
+            return []
+
+        cur_date = current_sports_day()
         matchups = [
             ("BOS", "NYK", -5.5, 226.5, 0.66),
             ("OKC", "DAL", -6.0, 231.5, 0.68),
@@ -748,7 +781,9 @@ class ModelHub:
         eff_min_edge = min_net_edge if min_net_edge is not None else self.settings.min_net_edge
         eff_fee = fee_per_contract if fee_per_contract is not None else self.settings.default_fee_dollars
         eff_bankroll = bankroll if bankroll is not None else self.settings.bankroll
-        slate_date = target_date or datetime.now().strftime("%Y-%m-%d")
+        clean_date = validate_iso_date(target_date)
+        slate_date = clean_date or current_sports_day()
+        self._last_completed_events_count = {}
 
         overrides = self.db.get_line_overrides()
         sports = ["NFL", "NBA"] if sport.lower() == "all" else [sport.upper()]
@@ -756,7 +791,7 @@ class ModelHub:
 
         for sp in sports:
             events = self._get_upcoming_events(
-                sp, target_date=target_date, mode=mode, force_refresh=fresh
+                sp, target_date=clean_date, mode=mode, force_refresh=fresh
             )
             if event_id_filter is not None:
                 events = [
@@ -797,7 +832,12 @@ class ModelHub:
                             mkt[open_k] = summary_mkt[open_k]
 
                 consensus = (
-                    self.odds.extract_consensus(sharp_odds, ev["home_name"], ev["away_name"])
+                    self.odds.extract_consensus(
+                        sharp_odds,
+                        ev["home_name"],
+                        ev["away_name"],
+                        start_time=ev.get("start_time"),
+                    )
                     if sharp_odds
                     else None
                 )
@@ -907,10 +947,11 @@ class ModelHub:
                         else []
                     )
                 else:
+                    ev_game_date = sports_day_for_iso(ev.get("start_time")) or slate_date
                     gpred = self.nba_model.predict_matchup(
                         home_team=h,
                         away_team=a,
-                        game_date=slate_date,
+                        game_date=ev_game_date,
                         spread_line=eff_spread_line,
                         total_line=eff_total_line,
                         injuries_by_team=injuries,
@@ -2117,7 +2158,9 @@ class ModelHub:
             else self.settings.include_dkex_cross_arb
         )
         eff_fee = self.settings.default_fee_dollars
-        slate_date = target_date or datetime.now().strftime("%Y-%m-%d")
+        clean_date = validate_iso_date(target_date)
+        slate_date = clean_date or current_sports_day()
+        self._last_completed_events_count = {}
 
         sports = ["NFL", "NBA"] if sport.lower() == "all" else [sport.upper()]
         book_f = book_filter.lower()
@@ -2142,7 +2185,7 @@ class ModelHub:
 
         for sp in sports:
             events = self._get_upcoming_events(
-                sp, target_date=target_date, mode=mode, force_refresh=fresh
+                sp, target_date=clean_date, mode=mode, force_refresh=fresh
             )
             if not events:
                 continue
@@ -2172,7 +2215,12 @@ class ModelHub:
                         ev["live_win_prob"] = summary_data["live_win_prob"]
 
                 consensus = (
-                    self.odds.extract_consensus(sharp_odds, ev["home_name"], ev["away_name"])
+                    self.odds.extract_consensus(
+                        sharp_odds,
+                        ev["home_name"],
+                        ev["away_name"],
+                        start_time=ev.get("start_time"),
+                    )
                     if sharp_odds
                     else None
                 )
@@ -2312,10 +2360,11 @@ class ModelHub:
                         else []
                     )
                 else:
+                    ev_game_date = sports_day_for_iso(ev.get("start_time")) or slate_date
                     gpred = self.nba_model.predict_matchup(
                         home_team=h,
                         away_team=a,
-                        game_date=slate_date,
+                        game_date=ev_game_date,
                         spread_line=mkt.get("home_spread"),
                         total_line=mkt.get("total_line"),
                         injuries_by_team=injuries,
@@ -3337,7 +3386,9 @@ class ModelHub:
 
         return {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "slate_date": clean_date,
             "games_count": len(games_seen),
+            "completed_games_count": sum(self._last_completed_events_count.values()),
             "total_candidates": len(picks_all),
             "count": len(visible_picks),
             "live_count": sum(1 for p in visible_picks if p.get("game_state") == "LIVE"),
