@@ -433,15 +433,47 @@ function formatAgeText(ageSec) {
   return ` · ${Math.round(s / 60)}m`;
 }
 
+function formatOddsKeyStatusText(k) {
+  if (!k) return 'Ready';
+  const st = String(k.status || 'ready').toLowerCase();
+  const rem = k.requests_remaining;
+  if (st === 'exhausted') return 'Exhausted (0 cr)';
+  if (st === 'invalid') return 'Invalid';
+  if (st === 'rate_limited') return 'Rate limited';
+  if (st === 'low_quota') return rem != null ? `Low · ${rem} cr` : 'Low quota';
+  if (rem != null) return `${rem} cr`;
+  return 'Ready';
+}
+
 function updateOddsApiPill(connected, cachedCount = 0, quota = null) {
   const pill = document.getElementById('odds-api-pill');
   const txt = document.getElementById('odds-api-text');
   if (connected) {
+    const keysTotal = Number(
+      (quota && quota.keys_total) || (state.serverConfig && state.serverConfig.odds_api_keys_count) || 0
+    );
+    const keysActive =
+      quota && quota.keys_active != null ? Number(quota.keys_active) : keysTotal;
+    const keysBadge =
+      keysTotal > 1
+        ? keysActive < keysTotal
+          ? ` · ${keysActive}/${keysTotal} keys`
+          : ` · ${keysTotal} keys`
+        : '';
     const rem = quota && quota.requests_remaining != null ? ` · ${quota.requests_remaining} cr` : '';
-    txt.textContent = cachedCount > 0 ? `DK+FD Sharp (${cachedCount})${rem}` : `DK+FD API${rem}`;
+    txt.textContent =
+      cachedCount > 0 ? `DK+FD Sharp (${cachedCount})${keysBadge}${rem}` : `DK+FD API${keysBadge}${rem}`;
+    if (quota && Array.isArray(quota.keys) && quota.keys.length > 0) {
+      pill.title = quota.keys
+        .map((k) => `${k.key_masked || `Key ${k.index}`}: ${formatOddsKeyStatusText(k)}`)
+        .join('\n');
+    } else {
+      pill.title = '';
+    }
     pill.classList.add('connected');
   } else {
     txt.textContent = state.traditionalMode ? 'DK Feed (No FD Key)' : 'ESPN / DK Feed';
+    pill.title = '';
     pill.classList.remove('connected');
   }
 }
@@ -724,10 +756,21 @@ async function loadServerConfig() {
     }
 
     const keyHint = document.getElementById('setting-odds-hint');
+    const q = cfg.odds_quota || {};
+    const keysCount = Number(cfg.odds_api_keys_count || q.keys_total || (cfg.odds_api_connected ? 1 : 0));
+    const keysActive = q.keys_active != null ? Number(q.keys_active) : keysCount;
+    const remTxt = q.requests_remaining != null ? ` · ${q.requests_remaining} cr remaining` : '';
     if (cfg.odds_api_connected) {
-      keyHint.textContent = `Connected (${cfg.odds_api_key_masked || 'active'}). Streaming live DraftKings, FanDuel & sharp consensus odds.`;
+      if (keysCount > 1) {
+        keyHint.textContent = `${keysCount} keys connected (${keysActive} active${remTxt}). Requests run concurrently across keys with automatic quota failover.`;
+      } else {
+        keyHint.textContent = `1 key connected (${cfg.odds_api_key_masked || 'active'}${remTxt}). Add more keys above to pool credits & fetch props in parallel.`;
+      }
     } else {
-      keyHint.textContent = 'Zero-key mode uses public ESPN DraftKings feeds. Add a free key to enable live FanDuel odds & automated DK ↔ FD arbitrage.';
+      keyHint.textContent = 'Zero-key mode uses public ESPN DraftKings feeds. Add one or more free keys to pool credits, fetch props concurrently, and enable live FanDuel odds.';
+    }
+    if (!settingsDialog.open) {
+      renderSettingsOddsKeysList(cfg);
     }
 
     document.getElementById('logout-btn').hidden = !cfg.auth_enabled;
@@ -755,10 +798,86 @@ async function loadServerConfig() {
 document.getElementById('setting-traditional-mode').addEventListener('change', syncSettingsDialogModeFields);
 
 let settingsSaved = false;
+const pendingRemovedOddsKeyIds = new Set();
+
+function renderSettingsOddsKeysList(cfg) {
+  const listEl = document.getElementById('setting-odds-keys-list');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  const quotaKeys = Array.isArray(cfg && cfg.odds_quota && cfg.odds_quota.keys)
+    ? cfg.odds_quota.keys
+    : [];
+  const items =
+    quotaKeys.length > 0
+      ? quotaKeys
+      : Array.isArray(cfg && cfg.odds_api_keys_masked)
+      ? cfg.odds_api_keys_masked.map((m, idx) => ({
+          index: idx + 1,
+          key_id: '',
+          key_masked: m,
+          status: 'ready',
+          requests_remaining: null,
+        }))
+      : [];
+
+  if (items.length === 0) {
+    listEl.hidden = true;
+    return;
+  }
+  listEl.hidden = false;
+
+  items.forEach((item) => {
+    const keyId = String(item.key_id || '');
+    const removing = keyId && pendingRemovedOddsKeyIds.has(keyId);
+    const chip = document.createElement('span');
+    chip.className = removing ? 'odds-key-chip is-removing' : 'odds-key-chip';
+
+    const label = document.createElement('span');
+    label.className = 'mono';
+    label.textContent = item.key_masked || `Key #${item.index}`;
+    chip.appendChild(label);
+
+    const statusBadge = document.createElement('span');
+    const st = String(item.status || 'ready').toLowerCase();
+    let stClass = 'odds-key-status';
+    if (st === 'active') stClass += ' is-ok';
+    else if (st === 'low_quota' || st === 'rate_limited') stClass += ' is-warn';
+    else if (st === 'exhausted' || st === 'invalid') stClass += ' is-bad';
+    statusBadge.className = stClass;
+    statusBadge.textContent = formatOddsKeyStatusText(item);
+    chip.appendChild(statusBadge);
+
+    if (keyId) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'odds-key-remove-btn';
+      btn.textContent = removing ? '↺' : '×';
+      btn.title = removing ? 'Keep this key' : 'Remove this key on save';
+      btn.setAttribute(
+        'aria-label',
+        removing ? `Keep key ${item.key_masked}` : `Remove key ${item.key_masked}`
+      );
+      btn.addEventListener('click', () => {
+        if (pendingRemovedOddsKeyIds.has(keyId)) {
+          pendingRemovedOddsKeyIds.delete(keyId);
+        } else {
+          pendingRemovedOddsKeyIds.add(keyId);
+        }
+        renderSettingsOddsKeysList(state.serverConfig);
+      });
+      chip.appendChild(btn);
+    }
+
+    listEl.appendChild(chip);
+  });
+}
+
 function openSettingsDialog() {
   if (settingsDialog.open) return;
   settingsSaved = false;
+  pendingRemovedOddsKeyIds.clear();
   document.getElementById('setting-odds-key').value = '';
+  renderSettingsOddsKeysList(state.serverConfig);
   syncSettingsDialogModeFields();
   settingsDialog.showModal();
 }
@@ -766,6 +885,7 @@ function openSettingsDialog() {
 // Cancel / Escape / light-dismiss: revert unsaved edits, since the bankroll & fee inputs in this
 // dialog are read live by getBankroll()/getFee() for every sizing request.
 settingsDialog.addEventListener('close', () => {
+  pendingRemovedOddsKeyIds.clear();
   if (!settingsSaved && state.authenticated) loadServerConfig();
 });
 
@@ -801,8 +921,19 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   }
   if (keyRaw.toUpperCase() === 'CLEAR') {
     payload.the_odds_api_key = '';
-  } else if (keyRaw !== '') {
-    payload.the_odds_api_key = keyRaw;
+  } else {
+    if (pendingRemovedOddsKeyIds.size > 0) {
+      payload.remove_the_odds_api_key_ids = Array.from(pendingRemovedOddsKeyIds);
+    }
+    if (keyRaw !== '') {
+      const addedKeys = keyRaw
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (addedKeys.length > 0) {
+        payload.add_the_odds_api_keys = addedKeys;
+      }
+    }
   }
 
   await withBusy(document.getElementById('save-settings-btn'), async () => {
@@ -813,6 +944,7 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
         body: JSON.stringify(payload),
       });
       settingsSaved = true;
+      pendingRemovedOddsKeyIds.clear();
       settingsDialog.close();
       await loadServerConfig();
       await loadPicks();

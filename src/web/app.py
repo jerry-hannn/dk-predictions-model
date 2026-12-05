@@ -21,8 +21,15 @@ from starlette.concurrency import run_in_threadpool
 
 from src.backtest.sportsbook_backtest import run_sportsbook_backtest
 from src.backtest.walk_forward import run_walk_forward_backtest
-from src.config import PROJECT_ROOT, get_settings, update_env_settings
+from src.config import (
+    PROJECT_ROOT,
+    format_odds_api_keys,
+    get_settings,
+    parse_odds_api_keys,
+    update_env_settings,
+)
 from src.data.espn_client import validate_iso_date
+from src.data.odds_client import mask_odds_api_key, odds_api_key_fingerprint
 from src.engine.recommender import ModelHub
 from src.storage.db import Database
 
@@ -152,6 +159,9 @@ class ConfigUpdateRequest(BaseModel):
     min_sb_ev_edge: Optional[float] = Field(None, ge=0.0, le=0.25)
     include_dkex_cross_arb: Optional[bool] = None
     the_odds_api_key: Optional[str] = None
+    the_odds_api_keys: Optional[list[str]] = None
+    add_the_odds_api_keys: Optional[list[str]] = None
+    remove_the_odds_api_key_ids: Optional[list[str]] = None
 
 
 class ContractEvalRequest(BaseModel):
@@ -431,11 +441,7 @@ def auth_logout(response: Response) -> dict[str, bool]:
 
 
 def _mask_api_key(raw: str) -> str:
-    if not raw:
-        return ""
-    if len(raw) <= 4:
-        return "••••"
-    return f"••••{raw[-4:]}"
+    return mask_odds_api_key(raw)
 
 
 @app.get("/api/config")
@@ -444,6 +450,7 @@ def get_config() -> dict[str, Any]:
     s = hub.settings
     nfl_cached, _ = hub.db.get_cache_with_age("odds_api:NFL:game_odds", allow_stale=True)
     nba_cached, _ = hub.db.get_cache_with_age("odds_api:NBA:game_odds", allow_stale=True)
+    masked_keys = [_mask_api_key(k) for k in s.the_odds_api_keys]
     return {
         "bankroll": s.bankroll,
         "default_fee_dollars": s.default_fee_dollars,
@@ -459,8 +466,10 @@ def get_config() -> dict[str, Any]:
         "min_arb_roi": s.min_arb_roi,
         "min_sb_ev_edge": s.min_sb_ev_edge,
         "include_dkex_cross_arb": s.include_dkex_cross_arb,
-        "odds_api_connected": bool(s.the_odds_api_key),
-        "odds_api_key_masked": _mask_api_key(s.the_odds_api_key),
+        "odds_api_connected": bool(s.the_odds_api_keys),
+        "odds_api_key_masked": ", ".join(masked_keys),
+        "odds_api_keys_masked": masked_keys,
+        "odds_api_keys_count": len(s.the_odds_api_keys),
         "sharp_events_cached": len(nfl_cached or []) + len(nba_cached or []),
         "odds_quota": hub.odds.get_quota_status(),
         "line_overrides_count": len(hub.db.get_line_overrides()),
@@ -501,8 +510,34 @@ def save_config(req: ConfigUpdateRequest) -> dict[str, Any]:
         updates["MIN_SB_EV_EDGE"] = f"{req.min_sb_ev_edge:.4f}"
     if req.include_dkex_cross_arb is not None:
         updates["INCLUDE_DKEX_CROSS_ARB"] = "true" if req.include_dkex_cross_arb else "false"
-    if req.the_odds_api_key is not None:
-        updates["THE_ODDS_API_KEY"] = req.the_odds_api_key.strip()
+
+    keys_modified = (
+        req.the_odds_api_key is not None
+        or req.the_odds_api_keys is not None
+        or req.add_the_odds_api_keys is not None
+        or req.remove_the_odds_api_key_ids is not None
+    )
+    if keys_modified:
+        if req.the_odds_api_key is not None or req.the_odds_api_keys is not None:
+            working_keys = list(
+                parse_odds_api_keys(req.the_odds_api_key, req.the_odds_api_keys)
+            )
+        else:
+            working_keys = list(get_settings().the_odds_api_keys)
+        if req.remove_the_odds_api_key_ids:
+            remove_ids = {
+                str(kid).strip()
+                for kid in req.remove_the_odds_api_key_ids
+                if str(kid).strip()
+            }
+            working_keys = [
+                k for k in working_keys if odds_api_key_fingerprint(k) not in remove_ids
+            ]
+        if req.add_the_odds_api_keys:
+            working_keys = list(parse_odds_api_keys(working_keys, req.add_the_odds_api_keys))
+        updates["THE_ODDS_API_KEY"] = format_odds_api_keys(working_keys)
+        updates["THE_ODDS_API_KEYS"] = ""
+
     if updates:
         update_env_settings(updates)
     return get_config()
@@ -557,7 +592,8 @@ def get_picks(
         "completed_games_count": sum(hub._last_completed_events_count.values()),
         "live_count": sum(1 for p in picks if p.get("game_state") == "LIVE"),
         "high_confidence_count": sum(1 for p in picks if p["confidence_tier"] in ("A+", "A")),
-        "odds_api_connected": bool(hub.settings.the_odds_api_key),
+        "odds_api_connected": bool(hub.settings.the_odds_api_keys),
+        "odds_api_keys_count": len(hub.settings.the_odds_api_keys),
         "odds_quota": hub.odds.get_quota_status(),
         "picks": picks,
         "ledger_summary": ledger,

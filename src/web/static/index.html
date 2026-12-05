@@ -984,8 +984,9 @@
       <hr class="dialog-divider">
 
       <div class="field">
-        <label for="setting-odds-key">The Odds API Key (Optional)</label>
-        <input id="setting-odds-key" type="password" autocomplete="off" placeholder="Leave blank to keep existing key">
+        <label for="setting-odds-key">The Odds API Keys (Optional · Multiple Supported)</label>
+        <div id="setting-odds-keys-list" class="odds-keys-list" hidden></div>
+        <textarea id="setting-odds-key" rows="2" autocomplete="off" spellcheck="false" placeholder="Add key(s) — one per line or comma-separated (leave blank to keep existing; CLEAR to remove all)"></textarea>
         <span id="setting-odds-hint" class="field-hint">Zero-key mode uses public ESPN &amp; DraftKings feeds automatically.</span>
       </div>
 

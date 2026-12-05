@@ -78,7 +78,7 @@ In addition to DraftKings Predictions (DKeX) binary contracts, the workspace inc
    - When **OFF** (default), the UI runs exclusively in DraftKings Predictions (DKeX) binary-contract mode.
    - When **ON**, the workspace switches exclusively to Traditional DK/FD views: Markets (American odds & DK vs. FD line shopping), the **Strategies** tab, the 3-mode Sportsbook **Analyzer**, the **Calibration** Strategy Verification Scorecard, and the **Unified Multi-Venue Ledger**.
 3. Configure optional **DK Bankroll ($)** and **FD Bankroll ($)** splits (used for per-book exposure tracking), **Anti-Limiting Arb Rounding** (`$0` exact, `$1`, or `$5`), **Min Arb ROI %**, **Min +EV Edge %**, and **Include DKeX cross-arbs** (default ON).
-4. Add a free **The Odds API** key to unlock simultaneous DraftKings, FanDuel, and sharp-book (`LowVig` / `BetOnline` / `Bovada`) game & player prop quotes using zero additional API credits.
+4. Add one or more free **The Odds API** keys (comma/newline-separated in Settings, or via `THE_ODDS_API_KEY` / `THE_ODDS_API_KEYS`) to pool monthly credits, fetch per-game props concurrently across keys, and automatically fail over when a key hits low quota or rate limits.
 
 ### The 5 Traditional DK/FD Strategies (`Strategies` Tab)
 1. **Cross-Book Arbitrage (`DK ↔ FD` + Optional `DKeX ↔ DK/FD`)**:

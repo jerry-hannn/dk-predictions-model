@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from dotenv import dotenv_values
@@ -32,6 +33,37 @@ def _ensure_writable_dir(path: Path) -> bool:
 
 PROJECT_ROOT = _resolve_project_root()
 ENV_FILE = PROJECT_ROOT / ".env"
+
+_ODDS_KEY_SPLIT_RE = re.compile(r"[\s,;]+")
+
+
+def parse_odds_api_keys(*sources: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Parse one or more Odds API keys from delimited strings or sequences, deduplicating in order."""
+    seen: set[str] = set()
+    keys: list[str] = []
+
+    def _consume_str(raw: str) -> None:
+        for token in _ODDS_KEY_SPLIT_RE.split(raw.strip()):
+            cleaned = token.strip().strip("\"'")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+
+    for src in sources:
+        if src is None:
+            continue
+        if isinstance(src, str):
+            _consume_str(src)
+        else:
+            for item in src:
+                if item is not None:
+                    _consume_str(str(item))
+    return tuple(keys)
+
+
+def format_odds_api_keys(keys: str | Sequence[str] | None) -> str:
+    """Serialize one or more Odds API keys into a canonical comma-separated string."""
+    return ",".join(parse_odds_api_keys(keys))
 
 
 def _parse_float(raw: str | None, default: float) -> float:
@@ -110,11 +142,17 @@ class Settings:
     min_sb_ev_edge: float = 0.02
     include_dkex_cross_arb: bool = True
     the_odds_api_key: str = ""
+    the_odds_api_keys: tuple[str, ...] = ()
     app_passcode: str = ""
     host: str = "0.0.0.0"
     port: int = 8000
     db_path: Path = PROJECT_ROOT / "data" / "dk_model.sqlite3"
     models_dir: Path = PROJECT_ROOT / "models"
+
+    def __post_init__(self) -> None:
+        merged = parse_odds_api_keys(self.the_odds_api_key, self.the_odds_api_keys)
+        self.the_odds_api_keys = merged
+        self.the_odds_api_key = merged[0] if merged else ""
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "Settings":
@@ -166,6 +204,11 @@ class Settings:
                 return str(file_vals[key])
             return os.getenv(key, default)
 
+        odds_keys = parse_odds_api_keys(
+            _lookup("THE_ODDS_API_KEY", ""),
+            _lookup("THE_ODDS_API_KEYS", ""),
+        )
+
         return cls(
             bankroll=_parse_float(_lookup("BANKROLL", "1000.0"), 1000.0),
             default_fee_dollars=_parse_float(_lookup("DEFAULT_FEE_DOLLARS", "0.015"), 0.015),
@@ -185,7 +228,8 @@ class Settings:
             include_dkex_cross_arb=_parse_bool(
                 _lookup("INCLUDE_DKEX_CROSS_ARB", "true"), True
             ),
-            the_odds_api_key=_lookup("THE_ODDS_API_KEY", "").strip(),
+            the_odds_api_key=odds_keys[0] if odds_keys else "",
+            the_odds_api_keys=odds_keys,
             app_passcode=_base_lookup("APP_PASSCODE", "").strip(),
             host=_base_lookup("HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_parse_int(_base_lookup("PORT", "8000"), 8000),

@@ -19,3 +19,5 @@ services:
         value: "0.015"
       - key: THE_ODDS_API_KEY
         sync: false
+      - key: THE_ODDS_API_KEYS
+        sync: false

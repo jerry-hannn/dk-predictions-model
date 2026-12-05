@@ -368,7 +368,7 @@ class ModelHub:
         self.nfl_loader = NFLLoader()
         self.nba_loader = NBALoader()
         self.espn = ESPNClient(db=self.db)
-        self.odds = OddsClient(api_key=self.settings.the_odds_api_key, db=self.db)
+        self.odds = OddsClient(api_keys=self.settings.the_odds_api_keys, db=self.db)
 
         self.nfl_model: NFLGameModel | None = None
         self.nba_model: NBAGameModel | None = None
@@ -810,6 +810,35 @@ class ModelHub:
                 else {}
             )
 
+            consensus_by_ev: dict[str, dict[str, Any] | None] = {}
+            prop_fetch_specs: list[tuple[str, bool]] = []
+            for ev in events:
+                ev_id_k = str(ev["event_id"])
+                cons = (
+                    self.odds.extract_consensus(
+                        sharp_odds,
+                        ev["home_name"],
+                        ev["away_name"],
+                        start_time=ev.get("start_time"),
+                    )
+                    if sharp_odds
+                    else None
+                )
+                consensus_by_ev[ev_id_k] = cons
+                if live_props and market_filter.lower() in ("all", "props"):
+                    base_mkt = ev.get("market", {}) or {}
+                    odds_eid = (cons.get("odds_event_id") if cons else None) or base_mkt.get(
+                        "odds_event_id"
+                    )
+                    if odds_eid:
+                        prop_fetch_specs.append((str(odds_eid), ev.get("state") == "IN"))
+
+            odds_props_by_event = (
+                self.odds.fetch_events_player_props(sp, prop_fetch_specs, force_refresh=fresh)
+                if prop_fetch_specs
+                else {}
+            )
+
             for ev in events:
                 h = ev["home_abbr"]
                 a = ev["away_abbr"]
@@ -831,16 +860,7 @@ class ModelHub:
                         if open_k in summary_mkt and open_k not in mkt:
                             mkt[open_k] = summary_mkt[open_k]
 
-                consensus = (
-                    self.odds.extract_consensus(
-                        sharp_odds,
-                        ev["home_name"],
-                        ev["away_name"],
-                        start_time=ev.get("start_time"),
-                    )
-                    if sharp_odds
-                    else None
-                )
+                consensus = consensus_by_ev.get(ev_id)
                 if consensus:
                     cons_age = consensus.get("odds_age_seconds")
                     # Never overwrite an active IN-PLAY game with a >5-minute-old stale sportsbook snapshot
@@ -877,12 +897,15 @@ class ModelHub:
                     and market_filter.lower() in ("all", "props")
                     and mkt.get("odds_event_id")
                 ):
-                    odds_props = self.odds.fetch_event_player_props(
-                        sp,
-                        str(mkt["odds_event_id"]),
-                        force_refresh=fresh,
-                        live_mode=is_live,
-                    )
+                    odds_eid_str = str(mkt["odds_event_id"])
+                    odds_props = odds_props_by_event.get(odds_eid_str)
+                    if odds_props is None:
+                        odds_props = self.odds.fetch_event_player_props(
+                            sp,
+                            odds_eid_str,
+                            force_refresh=fresh,
+                            live_mode=is_live,
+                        )
                     if odds_props:
                         merged_prop_mkts.update(odds_props)
                 live_prop_mkts = merged_prop_mkts if merged_prop_mkts else None
@@ -2198,6 +2221,62 @@ class ModelHub:
                 else {}
             )
 
+            consensus_by_ev: dict[str, dict[str, Any] | None] = {}
+            prop_window_by_ev: dict[str, bool] = {}
+            prop_fetch_specs: list[tuple[str, bool]] = []
+            for ev in events:
+                ev_id_k = str(ev["event_id"])
+                is_live_ev = ev.get("state") == "IN"
+                cons = (
+                    self.odds.extract_consensus(
+                        sharp_odds,
+                        ev["home_name"],
+                        ev["away_name"],
+                        start_time=ev.get("start_time"),
+                    )
+                    if sharp_odds
+                    else None
+                )
+                consensus_by_ev[ev_id_k] = cons
+
+                within_win = is_live_ev
+                if not within_win:
+                    st_iso = str(ev.get("start_time") or ev.get("commence_time") or "")
+                    if st_iso:
+                        try:
+                            from datetime import timezone as _tz
+
+                            st_dt = datetime.fromisoformat(st_iso.replace("Z", "+00:00"))
+                            if st_dt.tzinfo is None:
+                                st_dt = st_dt.replace(tzinfo=_tz.utc)
+                            hrs_away = (st_dt - datetime.now(_tz.utc)).total_seconds() / 3600.0
+                            max_hrs = 72.0 if sp == "NFL" else 48.0
+                            within_win = -6.0 <= hrs_away <= max_hrs
+                        except ValueError:
+                            within_win = True
+                    else:
+                        within_win = True
+                prop_window_by_ev[ev_id_k] = within_win
+
+                if live_props and within_win and market_filter.lower() in ("all", "props"):
+                    base_mkt = ev.get("market", {}) or {}
+                    cons_usable = cons is not None and not (
+                        is_live_ev
+                        and cons.get("odds_age_seconds") is not None
+                        and float(cons["odds_age_seconds"]) > 300.0
+                    )
+                    odds_eid = (
+                        cons.get("odds_event_id") if cons_usable and cons else None
+                    ) or base_mkt.get("odds_event_id")
+                    if odds_eid:
+                        prop_fetch_specs.append((str(odds_eid), is_live_ev))
+
+            odds_props_by_event = (
+                self.odds.fetch_events_player_props(sp, prop_fetch_specs, force_refresh=fresh)
+                if prop_fetch_specs
+                else {}
+            )
+
             for ev in events:
                 h = ev["home_abbr"]
                 a = ev["away_abbr"]
@@ -2214,16 +2293,7 @@ class ModelHub:
                     if ev.get("live_win_prob") is None and summary_data.get("live_win_prob") is not None:
                         ev["live_win_prob"] = summary_data["live_win_prob"]
 
-                consensus = (
-                    self.odds.extract_consensus(
-                        sharp_odds,
-                        ev["home_name"],
-                        ev["away_name"],
-                        start_time=ev.get("start_time"),
-                    )
-                    if sharp_odds
-                    else None
-                )
+                consensus = consensus_by_ev.get(ev_id)
                 if consensus:
                     cons_age = consensus.get("odds_age_seconds")
                     if not (is_live and cons_age is not None and float(cons_age) > 300.0):
@@ -2243,23 +2313,7 @@ class ModelHub:
                     merged_prop_mkts[norm_k] = pv_copy
 
                 # Only fetch paid per-event Odds API props for live games or games starting within 48h/72h
-                within_prop_window = is_live
-                if not within_prop_window:
-                    st_iso = str(ev.get("start_time") or ev.get("commence_time") or "")
-                    if st_iso:
-                        try:
-                            from datetime import timezone as _tz
-
-                            st_dt = datetime.fromisoformat(st_iso.replace("Z", "+00:00"))
-                            if st_dt.tzinfo is None:
-                                st_dt = st_dt.replace(tzinfo=_tz.utc)
-                            hrs_away = (st_dt - datetime.now(_tz.utc)).total_seconds() / 3600.0
-                            max_hrs = 72.0 if sp == "NFL" else 48.0
-                            within_prop_window = -6.0 <= hrs_away <= max_hrs
-                        except ValueError:
-                            within_prop_window = True
-                    else:
-                        within_prop_window = True
+                within_prop_window = prop_window_by_ev.get(ev_id, is_live)
 
                 if (
                     live_props
@@ -2268,13 +2322,18 @@ class ModelHub:
                     and mkt.get("odds_event_id")
                 ):
                     prop_diag["events_queried"] += 1
-                    odds_props = self.odds.fetch_event_player_props(
-                        sp,
-                        str(mkt["odds_event_id"]),
-                        force_refresh=fresh,
-                        live_mode=is_live,
+                    odds_eid_str = str(mkt["odds_event_id"])
+                    odds_props = odds_props_by_event.get(odds_eid_str)
+                    if odds_props is None:
+                        odds_props = self.odds.fetch_event_player_props(
+                            sp,
+                            odds_eid_str,
+                            force_refresh=fresh,
+                            live_mode=is_live,
+                        )
+                    last_d = self.odds.get_event_prop_diag(odds_eid_str) or getattr(
+                        self.odds, "_last_prop_diag", None
                     )
-                    last_d = getattr(self.odds, "_last_prop_diag", None)
                     if isinstance(last_d, dict):
                         if last_d.get("error"):
                             prop_diag["last_error"] = last_d["error"]
@@ -3393,7 +3452,8 @@ class ModelHub:
             "count": len(visible_picks),
             "live_count": sum(1 for p in visible_picks if p.get("game_state") == "LIVE"),
             "high_confidence_count": sum(1 for p in visible_picks if p["confidence_tier"] in ("A+", "A")),
-            "odds_api_connected": bool(self.settings.the_odds_api_key),
+            "odds_api_connected": bool(self.settings.the_odds_api_keys),
+            "odds_api_keys_count": len(self.settings.the_odds_api_keys),
             "has_fanduel_odds": has_any_fanduel,
             "odds_quota": self.odds.get_quota_status(),
             "prop_diagnostics": prop_diag,

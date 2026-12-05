@@ -13,6 +13,7 @@ services:
       - BANKROLL=${BANKROLL:-1000.0}
       - DEFAULT_FEE_DOLLARS=${DEFAULT_FEE_DOLLARS:-0.015}
       - THE_ODDS_API_KEY=${THE_ODDS_API_KEY:-}
+      - THE_ODDS_API_KEYS=${THE_ODDS_API_KEYS:-}
     volumes:
       - dkex_data:/data
 

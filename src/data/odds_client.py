@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import atexit
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import math
 import os
 import re
@@ -15,7 +18,7 @@ import httpx
 import requests
 from requests.adapters import HTTPAdapter
 
-from src.config import get_settings
+from src.config import get_settings, parse_odds_api_keys
 from src.engine.dk_math import american_to_implied_prob, clamp_prob, normalize_player_name
 from src.storage.db import Database
 
@@ -296,8 +299,64 @@ def _teams_match(a: str, b: str) -> bool:
     return len(ta) >= 4 and ta == tb
 
 
+def odds_api_key_fingerprint(raw: str) -> str:
+    """Return a stable, non-reversible 12-char identifier for an Odds API key."""
+    return hashlib.sha256(str(raw).encode("utf-8")).hexdigest()[:12]
+
+
+def mask_odds_api_key(raw: str) -> str:
+    """Return a safe display mask for an Odds API key (last 4 chars only)."""
+    if not raw:
+        return ""
+    if len(raw) <= 4:
+        return "••••"
+    return f"••••{raw[-4:]}"
+
+
+def _header_get(headers: Any, name: str) -> Any:
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return val
+        lower_name = name.lower()
+        val = headers.get(lower_name)
+        if val is not None:
+            return val
+        for k, v in headers.items():
+            if str(k).lower() == lower_name:
+                return v
+    return None
+
+
+def _safe_int_opt(val: Any) -> int | None:
+    if val is None:
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
+
+
+# Thread-safe in-process pool state for distributing concurrent requests across multiple keys.
+_KEY_POOL_LOCK = threading.Lock()
+_KEY_LAST_REQ_TS: dict[str, float] = {}
+_KEY_IN_FLIGHT: dict[str, int] = {}
+_RR_COUNTER: int = 0
+
+
+def _reset_key_pool_state() -> None:
+    """Reset in-memory key pool pacing/round-robin counters (for tests)."""
+    global _RR_COUNTER
+    with _KEY_POOL_LOCK:
+        _KEY_LAST_REQ_TS.clear()
+        _KEY_IN_FLIGHT.clear()
+        _RR_COUNTER = 0
+
+
 class OddsClient:
-    """Multi-book sharp consensus & DraftKings live line client via The Odds API v4."""
+    """Multi-book sharp consensus & DraftKings live line client via The Odds API v4 (multi-key pool)."""
 
     BASE_URL = "https://api.the-odds-api.com/v4"
     SPORT_KEYS = {
@@ -308,17 +367,38 @@ class OddsClient:
     # Alternate key used by tooling/tests (`odds_api:meta:quota`). Both are read and the most
     # recently updated snapshot wins, so the low-quota guard cannot be silently bypassed.
     QUOTA_CACHE_KEY_ALIASES: tuple[str, ...] = ("odds_api:meta:quota",)
+    KEY_QUOTA_CACHE_PREFIX = "odds_api:quota:key:"
+    LOW_QUOTA_THRESHOLD = 15
+    EXHAUSTED_COOLDOWN_SECONDS = 3600.0
+    INVALID_COOLDOWN_SECONDS = 1800.0
+    RATE_LIMIT_COOLDOWN_SECONDS = 25.0
 
-    def __init__(self, api_key: str | None = None, db: Database | None = None) -> None:
-        settings = get_settings()
-        self.api_key = api_key if api_key is not None else settings.the_odds_api_key
+    def __init__(
+        self,
+        api_key: str | Sequence[str] | None = None,
+        db: Database | None = None,
+        *,
+        api_keys: str | Sequence[str] | None = None,
+    ) -> None:
+        if api_key is None and api_keys is None:
+            self.api_keys: tuple[str, ...] = get_settings().the_odds_api_keys
+        else:
+            self.api_keys = parse_odds_api_keys(api_key, api_keys)
+        self.api_key: str = self.api_keys[0] if self.api_keys else ""
         self.db = db or Database()
+        self._prop_diag_lock = threading.Lock()
+        self._event_prop_diag: dict[str, dict[str, Any]] = {}
+        self._last_prop_diag: dict[str, Any] | None = None
 
     @property
     def enabled(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_keys)
 
-    def get_quota_status(self) -> dict[str, Any]:
+    @classmethod
+    def _key_quota_cache_key(cls, key: str) -> str:
+        return f"{cls.KEY_QUOTA_CACHE_PREFIX}{odds_api_key_fingerprint(key)}"
+
+    def _read_legacy_quota(self) -> dict[str, Any]:
         q: dict[str, Any] = {}
         for key in (self.QUOTA_CACHE_KEY, *self.QUOTA_CACHE_KEY_ALIASES):
             cand = self.db.get_cache(key)
@@ -326,38 +406,424 @@ class OddsClient:
                 continue
             if not q or float(cand.get("updated_at") or 0.0) > float(q.get("updated_at") or 0.0):
                 q = cand
-        rem = q.get("requests_remaining")
-        used = q.get("requests_used")
+        return q
+
+    def _read_key_quota(self, key: str) -> dict[str, Any]:
+        per_key = self.db.get_cache(self._key_quota_cache_key(key))
+        per_key_dict = per_key if isinstance(per_key, dict) else {}
+        if len(self.api_keys) == 1:
+            legacy = self._read_legacy_quota()
+            if legacy:
+                if not per_key_dict:
+                    return legacy
+                if float(legacy.get("updated_at") or 0.0) > float(
+                    per_key_dict.get("updated_at") or 0.0
+                ):
+                    return legacy
+        return per_key_dict
+
+    def _classify_key_state(
+        self, key: str, idx: int, now: float | None = None
+    ) -> dict[str, Any]:
+        now_ts = time.time() if now is None else now
+        q = self._read_key_quota(key)
+        rem = _safe_int_opt(q.get("requests_remaining"))
+        used = _safe_int_opt(q.get("requests_used"))
+        updated_at = q.get("updated_at")
+        raw_status = str(q.get("status") or "").lower()
         try:
-            low_guard = rem is not None and int(float(rem)) <= 15
+            cooldown_until = float(q.get("cooldown_until") or 0.0)
         except (TypeError, ValueError):
-            low_guard = False
+            cooldown_until = 0.0
+        cooldown_sec = max(0.0, round(cooldown_until - now_ts, 1)) if cooldown_until > now_ts else 0.0
+        is_cooling_down = cooldown_sec > 0.0
+
+        key_low_guard = rem is not None and rem <= self.LOW_QUOTA_THRESHOLD
+        if is_cooling_down and raw_status in ("exhausted", "invalid", "rate_limited"):
+            eff_status = raw_status
+        elif rem is not None and rem <= 0:
+            eff_status = "exhausted"
+        elif key_low_guard:
+            eff_status = "low_quota"
+        elif rem is not None:
+            eff_status = "active"
+        else:
+            eff_status = "ready"
+
+        eligible_normal = (
+            not is_cooling_down
+            and not key_low_guard
+            and eff_status not in ("exhausted", "invalid", "rate_limited")
+        )
         return {
+            "index": idx + 1,
+            "key": key,
+            "key_id": odds_api_key_fingerprint(key),
+            "key_masked": mask_odds_api_key(key),
             "requests_remaining": rem,
             "requests_used": used,
-            "low_quota_guard": low_guard,
-            "updated_at": q.get("updated_at"),
+            "low_quota_guard": key_low_guard or eff_status in ("exhausted", "invalid"),
+            "cooldown_seconds": cooldown_sec,
+            "status": eff_status,
+            "eligible_normal": eligible_normal,
+            "updated_at": updated_at,
         }
 
-    def _record_quota_headers(self, headers: Any) -> None:
-        rem_raw = headers.get("x-requests-remaining")
-        used_raw = headers.get("x-requests-used")
-        if rem_raw is None and used_raw is None:
-            return
-        try:
-            rem = int(float(rem_raw)) if rem_raw is not None else None
-            used = int(float(used_raw)) if used_raw is not None else None
-            self.db.set_cache(
-                self.QUOTA_CACHE_KEY,
+    def get_quota_status(self) -> dict[str, Any]:
+        if not self.api_keys:
+            q = self._read_legacy_quota()
+            rem = _safe_int_opt(q.get("requests_remaining"))
+            used = _safe_int_opt(q.get("requests_used"))
+            low_guard = rem is not None and rem <= self.LOW_QUOTA_THRESHOLD
+            return {
+                "requests_remaining": rem,
+                "requests_used": used,
+                "low_quota_guard": low_guard,
+                "updated_at": q.get("updated_at"),
+                "keys_total": 0,
+                "keys_active": 0,
+                "keys": [],
+            }
+
+        now_ts = time.time()
+        key_states = [
+            self._classify_key_state(k, idx, now=now_ts)
+            for idx, k in enumerate(self.api_keys)
+        ]
+        known_rem = [st["requests_remaining"] for st in key_states if st["requests_remaining"] is not None]
+        known_used = [st["requests_used"] for st in key_states if st["requests_used"] is not None]
+        updated_vals = [float(st["updated_at"]) for st in key_states if st["updated_at"] is not None]
+
+        total_rem = sum(known_rem) if known_rem else None
+        total_used = sum(known_used) if known_used else None
+        keys_active = sum(1 for st in key_states if st["eligible_normal"])
+        # Engage pool-level low-quota guard only when NO key is available for normal requests
+        # AND every configured key is low/exhausted/invalid (not merely in a brief 429 cooldown).
+        has_rate_limited = any(st["status"] == "rate_limited" for st in key_states)
+        low_quota_guard = (
+            keys_active == 0
+            and not has_rate_limited
+            and all(st["low_quota_guard"] for st in key_states)
+        )
+        return {
+            "requests_remaining": total_rem,
+            "requests_used": total_used,
+            "low_quota_guard": low_quota_guard,
+            "updated_at": max(updated_vals) if updated_vals else None,
+            "keys_total": len(self.api_keys),
+            "keys_active": keys_active,
+            "keys": [
                 {
-                    "requests_remaining": rem,
-                    "requests_used": used,
-                    "updated_at": round(time.time(), 1),
-                },
-                ttl_seconds=86400 * 14,
+                    "index": st["index"],
+                    "key_id": st["key_id"],
+                    "key_masked": st["key_masked"],
+                    "requests_remaining": st["requests_remaining"],
+                    "requests_used": st["requests_used"],
+                    "low_quota_guard": st["low_quota_guard"],
+                    "cooldown_seconds": st["cooldown_seconds"],
+                    "status": st["status"],
+                    "updated_at": st["updated_at"],
+                }
+                for st in key_states
+            ],
+        }
+
+    def _record_key_quota(
+        self,
+        key: str,
+        headers: Any,
+        *,
+        status: str | None = None,
+        cooldown_seconds: float = 0.0,
+        force_remaining: int | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        rem = _safe_int_opt(_header_get(headers, "x-requests-remaining"))
+        used = _safe_int_opt(_header_get(headers, "x-requests-used"))
+        if force_remaining is not None:
+            rem = force_remaining
+        if rem is None and used is None and status is None and cooldown_seconds <= 0.0:
+            return
+
+        now_ts = round(time.time(), 1)
+        prev = self.db.get_cache(self._key_quota_cache_key(key))
+        prev_dict = prev if isinstance(prev, dict) else {}
+
+        eff_rem = rem if rem is not None else _safe_int_opt(prev_dict.get("requests_remaining"))
+        eff_used = used if used is not None else _safe_int_opt(prev_dict.get("requests_used"))
+        eff_status = status if status is not None else str(prev_dict.get("status") or "ok")
+        if status == "ok":
+            cooldown_until = 0.0
+            eff_err = None
+        elif cooldown_seconds > 0.0:
+            cooldown_until = round(now_ts + cooldown_seconds, 1)
+            eff_err = last_error
+        else:
+            try:
+                cooldown_until = float(prev_dict.get("cooldown_until") or 0.0)
+            except (TypeError, ValueError):
+                cooldown_until = 0.0
+            eff_err = last_error if last_error is not None else prev_dict.get("last_error")
+
+        payload = {
+            "key_id": odds_api_key_fingerprint(key),
+            "key_masked": mask_odds_api_key(key),
+            "requests_remaining": eff_rem,
+            "requests_used": eff_used,
+            "status": eff_status,
+            "cooldown_until": cooldown_until,
+            "last_error": eff_err,
+            "updated_at": now_ts,
+        }
+        self.db.set_cache(self._key_quota_cache_key(key), payload, ttl_seconds=86400 * 14)
+
+        # Keep legacy aggregate snapshot updated for backwards compatibility with tooling/tests
+        agg = self.get_quota_status()
+        self.db.set_cache(
+            self.QUOTA_CACHE_KEY,
+            {
+                "requests_remaining": agg.get("requests_remaining"),
+                "requests_used": agg.get("requests_used"),
+                "keys_total": agg.get("keys_total"),
+                "keys_active": agg.get("keys_active"),
+                "updated_at": now_ts,
+            },
+            ttl_seconds=86400 * 14,
+        )
+
+    def _record_quota_headers(self, headers: Any, key: str | None = None) -> None:
+        target_key = key or self.api_key
+        if target_key:
+            self._record_key_quota(target_key, headers)
+            return
+        rem = _safe_int_opt(_header_get(headers, "x-requests-remaining"))
+        used = _safe_int_opt(_header_get(headers, "x-requests-used"))
+        if rem is None and used is None:
+            return
+        self.db.set_cache(
+            self.QUOTA_CACHE_KEY,
+            {
+                "requests_remaining": rem,
+                "requests_used": used,
+                "updated_at": round(time.time(), 1),
+            },
+            ttl_seconds=86400 * 14,
+        )
+
+    def _select_candidate_keys(self, force_refresh: bool = False) -> list[str]:
+        """
+        Return configured keys ordered for simultaneous load distribution and failover:
+          1. Healthy keys (not low-quota, not cooling down), preferring least in-flight + round-robin.
+          2. Low-quota reserve keys (>0 credits) when force_refresh=True, highest remaining first.
+          3. Briefly rate-limited keys (soonest cooldown expiry first) if healthy pool is empty/exhausted.
+          4. Exhausted/invalid keys as last resort only when force_refresh=True and no other key exists.
+        """
+        if not self.api_keys:
+            return []
+
+        global _RR_COUNTER
+        now_ts = time.time()
+        n = len(self.api_keys)
+        states = [
+            self._classify_key_state(k, idx, now=now_ts)
+            for idx, k in enumerate(self.api_keys)
+        ]
+
+        with _KEY_POOL_LOCK:
+            rr_start = _RR_COUNTER % n
+            _RR_COUNTER += 1
+            in_flight_snap = {
+                st["key_id"]: _KEY_IN_FLIGHT.get(st["key_id"], 0)
+                for st in states
+            }
+
+        tier1_healthy: list[tuple[int, int, str]] = []
+        tier2_low_reserve: list[tuple[int, int, int, str]] = []
+        tier3_rate_limited: list[tuple[float, int, str]] = []
+        tier4_last_resort: list[tuple[int, str]] = []
+
+        for idx, st in enumerate(states):
+            fp = st["key_id"]
+            in_flight = in_flight_snap.get(fp, 0)
+            rot = (idx - rr_start) % n
+            status = st["status"]
+            rem = st["requests_remaining"]
+
+            if st["eligible_normal"]:
+                tier1_healthy.append((in_flight, rot, st["key"]))
+            elif status == "low_quota" and (rem is None or rem > 0):
+                if force_refresh:
+                    tier2_low_reserve.append((-(rem or 0), in_flight, rot, st["key"]))
+            elif status == "rate_limited":
+                tier3_rate_limited.append((st["cooldown_seconds"], rot, st["key"]))
+            elif force_refresh:
+                tier4_last_resort.append((rot, st["key"]))
+
+        tier1_healthy.sort(key=lambda t: (t[0], t[1]))
+        tier2_low_reserve.sort(key=lambda t: (t[0], t[1], t[2]))
+        tier3_rate_limited.sort(key=lambda t: (t[0], t[1]))
+        tier4_last_resort.sort(key=lambda t: t[0])
+
+        ordered: list[str] = [k for _, _, k in tier1_healthy]
+        ordered.extend(k for _, _, _, k in tier2_low_reserve)
+        if tier3_rate_limited and (force_refresh or not ordered):
+            ordered.extend(k for _, _, k in tier3_rate_limited)
+        if force_refresh and not ordered:
+            ordered.extend(k for _, k in tier4_last_resort)
+        return ordered
+
+    @staticmethod
+    def _acquire_key_pace(key: str, pace_seconds: float) -> None:
+        """Apply per-key request pacing so distinct keys can execute in parallel without blocking each other."""
+        if pace_seconds <= 0.0:
+            return
+        fp = odds_api_key_fingerprint(key)
+        with _KEY_POOL_LOCK:
+            now_ts = time.time()
+            last_ts = _KEY_LAST_REQ_TS.get(fp, 0.0)
+            next_allowed = last_ts + pace_seconds
+            if next_allowed > now_ts:
+                wait = next_allowed - now_ts
+                _KEY_LAST_REQ_TS[fp] = next_allowed
+            else:
+                wait = 0.0
+                _KEY_LAST_REQ_TS[fp] = now_ts
+        if wait > 0.0:
+            time.sleep(wait)
+
+    @staticmethod
+    def _is_quota_exhausted_response(status_code: int, resp: Any, headers: Any) -> bool:
+        rem = _safe_int_opt(_header_get(headers, "x-requests-remaining"))
+        if rem is not None and rem <= 0:
+            return True
+        if status_code == 402:
+            return True
+        body_text = ""
+        try:
+            raw_text = getattr(resp, "text", None)
+            if isinstance(raw_text, str):
+                body_text = raw_text.lower()
+        except Exception:
+            body_text = ""
+        if not body_text:
+            try:
+                body_text = str(resp.json()).lower()
+            except Exception:
+                body_text = ""
+        return any(
+            tok in body_text
+            for tok in (
+                "out_of_usage_credits",
+                "usage_quota",
+                "usage quota",
+                "out of credits",
+                "quota exceeded",
+                "no remaining",
             )
-        except ValueError:
-            pass
+        )
+
+    def _request_json_with_failover(
+        self,
+        url: str,
+        base_params: dict[str, Any],
+        *,
+        expected_type: type,
+        force_refresh: bool = False,
+        pace_seconds: float = 0.0,
+    ) -> tuple[Any | None, int | None, str | None, str | None]:
+        """
+        Execute an Odds API GET across the configured key pool with per-key pacing,
+        concurrent key spreading, and automatic failover on 401/402/403/429 responses.
+        """
+        candidates = self._select_candidate_keys(force_refresh=force_refresh)
+        if not candidates:
+            return None, None, "quota_guard", None
+
+        last_status: int | None = None
+        last_err: str | None = None
+
+        for pos, key in enumerate(candidates):
+            fp = odds_api_key_fingerprint(key)
+            is_last_key = pos == len(candidates) - 1
+            max_attempts = 2 if is_last_key else 1
+
+            with _KEY_POOL_LOCK:
+                _KEY_IN_FLIGHT[fp] = _KEY_IN_FLIGHT.get(fp, 0) + 1
+            try:
+                should_stop_pool = False
+                for attempt in range(max_attempts):
+                    try:
+                        self._acquire_key_pace(key, pace_seconds)
+                        params = {**base_params, "apiKey": key}
+                        resp = http_get(url, params=params, timeout=10.0, raise_for_status=False)
+                        status_code = getattr(resp, "status_code", None)
+                        last_status = status_code
+                        headers = getattr(resp, "headers", None) or {}
+
+                        if status_code == 429:
+                            self._record_key_quota(
+                                key,
+                                headers,
+                                status="rate_limited",
+                                cooldown_seconds=self.RATE_LIMIT_COOLDOWN_SECONDS,
+                                last_error="HTTP 429 Rate Limited",
+                            )
+                            last_err = "HTTP 429 Rate Limited"
+                            if is_last_key and attempt == 0:
+                                time.sleep(0.9)
+                                continue
+                            break
+
+                        if status_code in (401, 402, 403):
+                            exhausted = self._is_quota_exhausted_response(status_code, resp, headers)
+                            if exhausted:
+                                self._record_key_quota(
+                                    key,
+                                    headers,
+                                    status="exhausted",
+                                    cooldown_seconds=self.EXHAUSTED_COOLDOWN_SECONDS,
+                                    force_remaining=0,
+                                    last_error=f"HTTP {status_code} Quota Exhausted",
+                                )
+                                last_err = f"HTTP {status_code} Quota Exhausted"
+                            else:
+                                self._record_key_quota(
+                                    key,
+                                    headers,
+                                    status="invalid",
+                                    cooldown_seconds=self.INVALID_COOLDOWN_SECONDS,
+                                    last_error=f"HTTP {status_code} Invalid Key",
+                                )
+                                last_err = f"HTTP {status_code} Invalid Key"
+                            break
+
+                        self._record_key_quota(key, headers, status="ok")
+                        resp.raise_for_status()
+                        payload = resp.json()
+                        if not isinstance(payload, expected_type):
+                            raise ValueError("Unexpected Odds API payload shape")
+                        return payload, status_code or 200, None, mask_odds_api_key(key)
+                    except Exception as exc:
+                        # httpx error strings embed the full request URL, including the apiKey param
+                        last_err = _redact_api_key(str(exc))
+                        if last_status == 429 and is_last_key and attempt == 0:
+                            time.sleep(0.9)
+                            continue
+                        if last_status in (401, 402, 403, 429):
+                            break
+                        should_stop_pool = True
+                        break
+                if should_stop_pool:
+                    break
+            finally:
+                with _KEY_POOL_LOCK:
+                    remaining_in_flight = _KEY_IN_FLIGHT.get(fp, 1) - 1
+                    if remaining_in_flight <= 0:
+                        _KEY_IN_FLIGHT.pop(fp, None)
+                    else:
+                        _KEY_IN_FLIGHT[fp] = remaining_in_flight
+
+        return None, last_status, last_err, None
 
     def fetch_game_odds(
         self,
@@ -366,9 +832,9 @@ class OddsClient:
         live_mode: bool = False,
     ) -> list[dict[str, Any]]:
         """
-        Fetch multi-book h2h, spreads, and totals if THE_ODDS_API_KEY is configured.
+        Fetch multi-book h2h, spreads, and totals if one or more Odds API keys are configured.
         Uses `regions=us` (3 credits vs 6 for `us,eu`) and dynamic TTL (90s in-play vs 600s pre-game)
-        to preserve free-tier API credits while keeping live lines fresh.
+        to preserve API credits while automatically failing over across configured keys.
         """
         if not self.enabled:
             return []
@@ -393,26 +859,34 @@ class OddsClient:
 
         url = f"{self.BASE_URL}/sports/{sport_key}/odds"
         # `us` includes DraftKings, FanDuel, BetMGM, Caesars, BetRivers, LowVig, BetOnline, Bovada (3 credits)
-        params = {
-            "apiKey": self.api_key,
+        base_params = {
             "regions": "us",
             "markets": "h2h,spreads,totals",
             "oddsFormat": "american",
         }
-        try:
-            resp = http_get(url, params=params, timeout=10.0, raise_for_status=False)
-            self._record_quota_headers(resp.headers)
-            resp.raise_for_status()
-            payload = resp.json()
-            if not isinstance(payload, list):
-                # Error envelopes (e.g. {"message": ...}) must not overwrite good cached odds
-                raise ValueError("Unexpected Odds API payload shape")
+        payload, _status, _err, _key_masked = self._request_json_with_failover(
+            url,
+            base_params,
+            expected_type=list,
+            force_refresh=force_refresh,
+            pace_seconds=0.0,
+        )
+        if isinstance(payload, list):
             ttl = 90 if live_mode else 600
             self.db.set_cache(cache_key, payload, ttl_seconds=ttl)
             return payload
-        except Exception:
-            stale, _ = self.db.get_cache_with_age(cache_key, allow_stale=True)
-            return stale or []
+
+        stale, _ = self.db.get_cache_with_age(cache_key, allow_stale=True)
+        return stale or []
+
+    def _set_prop_diag(self, odds_event_id: str, diag: dict[str, Any]) -> None:
+        with self._prop_diag_lock:
+            self._event_prop_diag[str(odds_event_id)] = diag
+            self._last_prop_diag = diag
+
+    def get_event_prop_diag(self, odds_event_id: str) -> dict[str, Any] | None:
+        with self._prop_diag_lock:
+            return self._event_prop_diag.get(str(odds_event_id))
 
     def fetch_event_player_props(
         self,
@@ -423,7 +897,7 @@ class OddsClient:
     ) -> dict[tuple[str, str], dict[str, Any]]:
         """
         Opt-in fetch of live DraftKings / US sportsbook player prop lines & implied contract prices
-        for a specific event ID. Guarded against low free-tier API quota.
+        for a specific event ID. Automatically rotates & fails over across configured API keys.
         """
         if not self.enabled or not odds_event_id:
             return {}
@@ -451,76 +925,123 @@ class OddsClient:
         quota = self.get_quota_status()
         rem = quota.get("requests_remaining")
         if quota["low_quota_guard"] and not force_refresh:
-            self._last_prop_diag = {
-                "status": "quota_guard",
-                "requests_remaining": rem,
-                "http_status": None,
-                "error": f"Low Odds API quota ({rem} cr remaining <= 15)",
-            }
+            self._set_prop_diag(
+                odds_event_id,
+                {
+                    "status": "quota_guard",
+                    "requests_remaining": rem,
+                    "http_status": None,
+                    "error": f"Low Odds API quota ({rem} cr remaining <= {self.LOW_QUOTA_THRESHOLD} across {quota.get('keys_total', 1)} key(s))",
+                },
+            )
             return {}
 
         prop_map = PROP_MARKET_MAP_NBA if sport_u == "NBA" else PROP_MARKET_MAP_NFL
         url = f"{self.BASE_URL}/sports/{sport_key}/events/{odds_event_id}/odds"
-        params = {
-            "apiKey": self.api_key,
+        base_params = {
             "regions": "us",
             "markets": ",".join(prop_map.keys()),
             "bookmakers": "draftkings,fanduel,betmgm",
             "oddsFormat": "american",
         }
-        # Gentle pacing across sequential event-prop requests to avoid free-tier HTTP 429 bursts
-        now_ts = time.time()
-        last_ts = getattr(self, "_last_prop_http_ts", 0.0)
-        if last_ts > 0.0 and (now_ts - last_ts) < 0.22:
-            time.sleep(0.22 - (now_ts - last_ts))
 
-        payload: dict[str, Any] | None = None
-        last_status: int | None = None
-        last_err: str | None = None
-        for attempt in range(2):
-            try:
-                self._last_prop_http_ts = time.time()
-                resp = http_get(url, params=params, timeout=10.0, raise_for_status=False)
-                last_status = getattr(resp, "status_code", None)
-                self._record_quota_headers(resp.headers)
-                if last_status == 429 and attempt == 0:
-                    time.sleep(0.9)
-                    continue
-                resp.raise_for_status()
-                payload = resp.json()
-                last_err = None
-                break
-            except Exception as exc:
-                # httpx error strings embed the full request URL, including the apiKey param
-                last_err = _redact_api_key(str(exc))
-                if attempt == 0 and last_status == 429:
-                    time.sleep(0.9)
-                    continue
-                break
+        payload, last_status, last_err, used_key_masked = self._request_json_with_failover(
+            url,
+            base_params,
+            expected_type=dict,
+            force_refresh=force_refresh,
+            pace_seconds=0.22,
+        )
 
         if not isinstance(payload, dict):
-            self._last_prop_diag = {
-                "status": "http_error",
-                "http_status": last_status,
-                "error": last_err or f"HTTP {last_status}",
-            }
+            if last_err == "quota_guard":
+                self._set_prop_diag(
+                    odds_event_id,
+                    {
+                        "status": "quota_guard",
+                        "requests_remaining": self.get_quota_status().get("requests_remaining"),
+                        "http_status": None,
+                        "error": f"Low Odds API quota ({rem} cr remaining <= {self.LOW_QUOTA_THRESHOLD})",
+                    },
+                )
+            else:
+                self._set_prop_diag(
+                    odds_event_id,
+                    {
+                        "status": "http_error",
+                        "http_status": last_status,
+                        "error": last_err or f"HTTP {last_status}",
+                    },
+                )
             return {}
 
         raw_books = [
             str(b.get("key", "")).lower() for b in (payload.get("bookmakers") or [])
         ]
         parsed = self.extract_player_prop_lines(sport_u, payload)
-        self._last_prop_diag = {
-            "status": "ok",
-            "http_status": last_status or 200,
-            "bookmakers_seen": sorted(set(raw_books)),
-            "props_extracted": len(parsed),
-            "error": None,
-        }
+        self._set_prop_diag(
+            odds_event_id,
+            {
+                "status": "ok",
+                "http_status": last_status or 200,
+                "key_masked": used_key_masked,
+                "bookmakers_seen": sorted(set(raw_books)),
+                "props_extracted": len(parsed),
+                "error": None,
+            },
+        )
         serializable = {f"{p_low}::{col}": val for (p_low, col), val in parsed.items()}
         ttl = (120 if live_mode else 900) if serializable else 120
         self.db.set_cache(cache_key, serializable, ttl_seconds=ttl)
         return parsed
+
+    def fetch_events_player_props(
+        self,
+        sport: str,
+        event_specs: Sequence[tuple[str, bool]],
+        force_refresh: bool = False,
+    ) -> dict[str, dict[tuple[str, str], dict[str, Any]]]:
+        """
+        Fetch player props for multiple events, running concurrently across distinct Odds API keys
+        when more than one key is configured.
+        """
+        if not self.enabled or not event_specs:
+            return {}
+
+        deduped: list[tuple[str, bool]] = []
+        seen_ids: set[str] = set()
+        for eid_raw, is_live in event_specs:
+            eid = str(eid_raw or "").strip()
+            if not eid or eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            deduped.append((eid, bool(is_live)))
+
+        if not deduped:
+            return {}
+
+        # Single key or single event: keep sequential to avoid bursting one key's rate limit
+        if len(self.api_keys) <= 1 or len(deduped) <= 1:
+            return {
+                eid: self.fetch_event_player_props(
+                    sport, eid, force_refresh=force_refresh, live_mode=is_live
+                )
+                for eid, is_live in deduped
+            }
+
+        max_workers = min(len(self.api_keys), len(deduped), 8)
+        results: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+
+        def _fetch_one(spec: tuple[str, bool]) -> tuple[str, dict[tuple[str, str], dict[str, Any]]]:
+            eid, is_live = spec
+            return eid, self.fetch_event_player_props(
+                sport, eid, force_refresh=force_refresh, live_mode=is_live
+            )
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for eid, props in pool.map(_fetch_one, deduped):
+                results[eid] = props
+        return results
 
     @staticmethod
     def extract_player_prop_lines(

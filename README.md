@@ -22,7 +22,7 @@ cp .env.example .env
 dkmodel
 ```
 
-Open **`http://localhost:8000`** in your browser. Bankroll, fee tier, Kelly sizing, Odds API key, live feed refresh, model retraining, and walk-forward backtests are all managed directly inside the UI.
+Open **`http://localhost:8000`** in your browser. Bankroll, fee tier, Kelly sizing, Odds API key(s) (multiple keys supported concurrently), live feed refresh, model retraining, and walk-forward backtests are all managed directly inside the UI.
 
 ## Remote Hosting
 
