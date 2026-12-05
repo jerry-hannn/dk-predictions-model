@@ -589,7 +589,7 @@ def get_picks(
         "count": len(picks),
         "total_candidates": len(all_candidates),
         "games_count": len({c["event_id"] for c in all_candidates}),
-        "completed_games_count": sum(hub._last_completed_events_count.values()),
+        **hub.get_slate_diagnostics(),
         "live_count": sum(1 for p in picks if p.get("game_state") == "LIVE"),
         "high_confidence_count": sum(1 for p in picks if p["confidence_tier"] in ("A+", "A")),
         "odds_api_connected": bool(hub.settings.the_odds_api_keys),

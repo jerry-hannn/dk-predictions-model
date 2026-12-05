@@ -32,6 +32,8 @@ _RETRY_STATUSES = frozenset({502, 503, 504})
 _RETRY_EXCEPTIONS: tuple[type[BaseException], ...] = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    httpx.ReadError,
     httpx.RemoteProtocolError,  # server closed a pooled keep-alive connection
     httpx.PoolTimeout,
 )

@@ -243,3 +243,94 @@ def test_api_date_validation_and_completed_slate_metadata(
     assert sb_body["picks"] == []
     assert sb_body["games_count"] == 0
     assert sb_body["completed_games_count"] == 2
+
+
+def test_odds_api_fallback_when_espn_fails_and_feed_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_file = tmp_path / "odds_fb.sqlite3"
+    models_dir = tmp_path / "models"
+    monkeypatch.setenv("DB_PATH", str(db_file))
+    monkeypatch.setenv("MODELS_DIR", str(models_dir))
+
+    NFLLoader().load_schedules()
+    NFLLoader().load_player_logs()
+    NBALoader().load_games()
+    NBALoader().load_player_logs()
+
+    client = TestClient(app)
+
+    # 1. ESPN fails with no Odds API key -> feed_offline=True and feed_error surfaced
+    monkeypatch.delenv("THE_ODDS_API_KEY", raising=False)
+
+    def _boom(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("ESPN 403 blocked")
+
+    monkeypatch.setattr(espn_mod, "http_get", _boom)
+    r_err = client.get("/api/picks?sport=nba&date=2026-12-04&include_passes=true&live_props=false")
+    assert r_err.status_code == 200
+    err_body = r_err.json()
+    assert err_body["games_count"] == 0
+    assert err_body["feed_offline"] is True
+    assert err_body["feed_error"] and "403" in err_body["feed_error"]
+
+    # 2. ESPN fails (or returns empty) WITH Odds API key -> recovers exact date's games from Odds API
+    monkeypatch.setenv("THE_ODDS_API_KEY", "test-key")
+    odds_fixture = [
+        {
+            "id": "odds_dec04_sas_dal",
+            "home_team": "Dallas Mavericks",
+            "away_team": "San Antonio Spurs",
+            "commence_time": "2026-12-05T02:30:00Z",  # Fri Dec 4, 9:30 PM ET
+            "bookmakers": [
+                {
+                    "key": "draftkings",
+                    "markets": [
+                        {
+                            "key": "h2h",
+                            "outcomes": [
+                                {"name": "Dallas Mavericks", "price": 250},
+                                {"name": "San Antonio Spurs", "price": -300},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "id": "odds_dec06_bos_det",
+            "home_team": "Detroit Pistons",
+            "away_team": "Boston Celtics",
+            "commence_time": "2026-12-07T00:30:00Z",  # Sun Dec 6, 7:30 PM ET
+            "bookmakers": [],
+        },
+    ]
+    monkeypatch.setattr(
+        OddsClient,
+        "fetch_game_odds",
+        lambda self, sport, force_refresh=False, live_mode=False: (
+            odds_fixture if sport.upper() == "NBA" else []
+        ),
+    )
+
+    r_ok = client.get("/api/picks?sport=nba&date=2026-12-04&include_passes=true&live_props=false")
+    assert r_ok.status_code == 200
+    ok_body = r_ok.json()
+    assert ok_body["games_count"] == 1
+    assert ok_body["feed_offline"] is False
+    assert all(p["short_name"] == "SAS @ DAL" for p in ok_body["picks"])
+
+    # 3. Timing-mode mismatch diagnostics: mode=pregame on a date with only LIVE games reports live_games_count
+    live_only_payload = {
+        "events": [
+            _raw_espn_event("nba_live_1", "2026-12-05T00:00:00Z", "ATL", "PHI", state="in"),
+        ]
+    }
+    monkeypatch.setattr(espn_mod, "http_get", lambda *a, **kw: _FakeResp(live_only_payload))
+    r_pre = client.get("/api/picks?sport=nba&mode=pregame&date=2026-12-04&include_passes=true&live_props=false")
+    assert r_pre.status_code == 200
+    pre_body = r_pre.json()
+    assert pre_body["games_count"] == 0
+    assert pre_body["live_games_count"] == 1
+    assert pre_body["pregame_games_count"] == 0
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,8 @@ from zoneinfo import ZoneInfo
 from src.data.odds_client import devig_american_pair, http_get
 from src.engine.dk_math import normalize_player_name
 from src.storage.db import Database
+
+logger = logging.getLogger(__name__)
 
 HEADERS = {
     "User-Agent": (
@@ -412,6 +415,7 @@ class ESPNClient:
     def __init__(self, db: Database | None = None) -> None:
         self.db = db or Database()
         self.last_scoreboard_offline: dict[str, bool] = {}
+        self.last_scoreboard_error: dict[str, str | None] = {}
 
     def fetch_scoreboard(
         self,
@@ -443,6 +447,7 @@ class ESPNClient:
 
         normalized_events: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        load_errors: list[str] = []
 
         def _load_date(d_param: str | None) -> dict[str, Any] | None:
             cache_key = f"espn:scoreboard:{sport_u}:{d_param or 'current_week'}"
@@ -455,6 +460,7 @@ class ESPNClient:
                     payload = resp.json()
                     if not isinstance(payload, dict):
                         raise ValueError("Unexpected ESPN scoreboard payload")
+                    raw_events = payload.get("events") or []
                     has_live = any(
                         str(
                             ((ev.get("competitions") or [{}])[0].get("status") or {})
@@ -462,14 +468,29 @@ class ESPNClient:
                             .get("state", "")
                         ).lower()
                         == "in"
-                        for ev in payload.get("events") or []
+                        for ev in raw_events
                         if isinstance(ev, dict) and ev.get("competitions")
                     )
-                    # Keep short 45s TTL while games are actively in progress; 300s otherwise
-                    ttl = 45 if has_live else 300
+                    # Keep short 45s TTL while live, 30s on empty slates (e.g. TBD tournament
+                    # schedules), and 300s otherwise.
+                    ttl = 45 if has_live else (30 if not raw_events else 300)
                     self.db.set_cache(cache_key, payload, ttl_seconds=ttl)
-                except Exception:
-                    payload, _ = self.db.get_cache_with_age(cache_key, allow_stale=True)
+                except Exception as exc:
+                    err_msg = f"{exc.__class__.__name__}: {exc}".strip()[:180]
+                    load_errors.append(err_msg)
+                    logger.warning(
+                        "ESPN scoreboard fetch failed for %s (dates=%s): %s",
+                        sport_u,
+                        d_param or "current_week",
+                        err_msg,
+                    )
+                    stale, _ = self.db.get_cache_with_age(cache_key, allow_stale=True)
+                    # Never serve an old empty snapshot on an error (otherwise a transient failure
+                    # masquerades as a confirmed empty slate).
+                    if isinstance(stale, dict) and (stale.get("events") or []):
+                        payload = stale
+                    else:
+                        payload = None
             return payload if isinstance(payload, dict) else None
 
         # Multi-day NBA slates: fetch the dates concurrently (results kept in date order)
@@ -479,7 +500,9 @@ class ESPNClient:
         else:
             payloads = [_load_date(d) for d in dates_to_check]
 
-        self.last_scoreboard_offline[sport_u] = all(p is None for p in payloads)
+        is_offline = all(p is None for p in payloads)
+        self.last_scoreboard_offline[sport_u] = is_offline
+        self.last_scoreboard_error[sport_u] = load_errors[0] if (is_offline and load_errors) else None
 
         for payload in payloads:
             if not payload:

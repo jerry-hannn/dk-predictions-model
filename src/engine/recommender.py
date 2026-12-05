@@ -6,7 +6,7 @@ import math
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,8 @@ from scipy.stats import norm, t as student_t
 from src.config import PROJECT_ROOT, Settings, get_settings
 from src.data.espn_client import (
     ESPNClient,
+    NFL_STADIUMS,
+    TEAM_NAME_TO_ABBR,
     classify_injury_status,
     current_sports_day,
     sports_day_for_iso,
@@ -374,6 +376,29 @@ class ModelHub:
         self.nba_model: NBAGameModel | None = None
         self.props_engine: PlayerPropsEngine | None = None
         self._last_completed_events_count: dict[str, int] = {}
+        self._last_slate_counts: dict[str, dict[str, int]] = {}
+        self._last_feed_offline: dict[str, bool] = {}
+        self._last_feed_errors: dict[str, str] = {}
+
+    def _reset_slate_diagnostics(self) -> None:
+        self._last_completed_events_count = {}
+        self._last_slate_counts = {}
+        self._last_feed_offline = {}
+        self._last_feed_errors = {}
+
+    def get_slate_diagnostics(self) -> dict[str, Any]:
+        pre_cnt = sum(v.get("pre", 0) for v in self._last_slate_counts.values())
+        live_cnt = sum(v.get("in", 0) for v in self._last_slate_counts.values())
+        post_cnt = sum(self._last_completed_events_count.values())
+        offline_any = any(self._last_feed_offline.values())
+        err_parts = [f"{sp}: {msg}" for sp, msg in self._last_feed_errors.items() if msg]
+        return {
+            "pregame_games_count": pre_cnt,
+            "live_games_count": live_cnt,
+            "completed_games_count": post_cnt,
+            "feed_offline": offline_any,
+            "feed_error": "; ".join(err_parts) if err_parts else None,
+        }
 
     @property
     def props_path(self) -> Path:
@@ -474,6 +499,10 @@ class ModelHub:
             )
             out[lg.lower()] = {
                 "scoreboard_events": len(sb),
+                "scoreboard_offline": bool(
+                    getattr(self.espn, "last_scoreboard_offline", {}).get(lg, False)
+                ),
+                "scoreboard_error": getattr(self.espn, "last_scoreboard_error", {}).get(lg),
                 "live_in_play_events": len(live_evs),
                 "injured_teams_tracked": len(inj),
                 "espn_prop_events": len(espn_props),
@@ -601,6 +630,108 @@ class ModelHub:
             self.props_engine = _load_cached_artifact(props_path, joblib.load)
         self._maybe_schedule_stale_data_refresh()
 
+    def _events_from_odds_api(
+        self,
+        sport_u: str,
+        target_date: str | None = None,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Build normalized upcoming/live events from cached Odds API fixtures when ESPN is unavailable or empty."""
+        if not self.odds.enabled:
+            return []
+        odds_events = self.odds.fetch_game_odds(sport_u, force_refresh=force_refresh)
+        if not odds_events:
+            return []
+
+        now_utc = datetime.now(timezone.utc)
+        out: list[dict[str, Any]] = []
+        for ev in odds_events:
+            if not isinstance(ev, dict):
+                continue
+            commence_raw = str(ev.get("commence_time") or "").strip()
+            if not commence_raw:
+                continue
+            ev_day = sports_day_for_iso(commence_raw)
+            if target_date is not None and ev_day != target_date:
+                continue
+
+            home_name = str(ev.get("home_team") or "").strip()
+            away_name = str(ev.get("away_team") or "").strip()
+            h_abbr = TEAM_NAME_TO_ABBR.get(home_name.lower())
+            a_abbr = TEAM_NAME_TO_ABBR.get(away_name.lower())
+            if not h_abbr or not a_abbr:
+                continue
+
+            try:
+                ko_dt = datetime.fromisoformat(commence_raw.replace("Z", "+00:00"))
+                if ko_dt.tzinfo is None:
+                    ko_dt = ko_dt.replace(tzinfo=timezone.utc)
+                ko_utc = ko_dt.astimezone(timezone.utc)
+            except ValueError:
+                continue
+
+            elapsed_sec = (now_utc - ko_utc).total_seconds()
+            if elapsed_sec > 4.5 * 3600.0:
+                state = "POST"
+                status_name = "STATUS_FINAL"
+                status_detail = "Final"
+                elapsed_frac = 1.0
+                rem_mins = 0.0
+            elif elapsed_sec >= 0.0:
+                state = "IN"
+                status_name = "STATUS_IN_PROGRESS"
+                status_detail = "Live (Odds API)"
+                dur_sec = 3.25 * 3600.0 if sport_u == "NFL" else 2.5 * 3600.0
+                elapsed_frac = min(0.92, max(0.05, elapsed_sec / dur_sec))
+                full_mins = 60.0 if sport_u == "NFL" else 48.0
+                rem_mins = round(full_mins * (1.0 - elapsed_frac), 1)
+            else:
+                state = "PRE"
+                status_name = "STATUS_SCHEDULED"
+                status_detail = ev_day or ""
+                elapsed_frac = 0.0
+                rem_mins = 60.0 if sport_u == "NFL" else 48.0
+
+            indoor = True if sport_u == "NBA" else bool(NFL_STADIUMS.get(h_abbr, (0.0, 0.0, False))[2])
+            ev_id = str(ev.get("id") or f"{sport_u}_{ev_day}_{a_abbr}_{h_abbr}")
+            out.append(
+                {
+                    "event_id": f"odds:{ev_id}",
+                    "sport": sport_u,
+                    "event_name": f"{away_name} @ {home_name}",
+                    "short_name": f"{a_abbr} @ {h_abbr}",
+                    "start_time": commence_raw,
+                    "state": state,
+                    "status": status_name,
+                    "status_detail": status_detail,
+                    "period": 1 if state == "IN" else 0,
+                    "clock_seconds": 0.0,
+                    "display_clock": "0:00",
+                    "elapsed_fraction": elapsed_frac,
+                    "remaining_minutes": rem_mins,
+                    "home_score": 0,
+                    "away_score": 0,
+                    "live_win_prob": None,
+                    "possession_team": None,
+                    "is_red_zone": False,
+                    "down_distance": "",
+                    "home_id": "",
+                    "away_id": "",
+                    "home_abbr": h_abbr,
+                    "away_abbr": a_abbr,
+                    "home_name": home_name,
+                    "away_name": away_name,
+                    "indoor": indoor,
+                    "temp_f": 70.0 if indoor else 64.0,
+                    "has_espn_temp": False,
+                    "wind_mph": 0.0 if indoor else 5.0,
+                    "weather_condition": "",
+                    "precip_prob": 0.0,
+                    "market": {},
+                }
+            )
+        return out
+
     def _get_upcoming_events(
         self,
         sport: str,
@@ -620,9 +751,33 @@ class ModelHub:
         events = self.espn.fetch_scoreboard(
             sport_u, target_date=clean_date, force_refresh=force_refresh
         )
-        self._last_completed_events_count[sport_u] = sum(
-            1 for e in events if e.get("state") == "POST"
+        is_offline = bool(
+            getattr(self.espn, "last_scoreboard_offline", {}).get(sport_u, False)
         )
+        espn_err = getattr(self.espn, "last_scoreboard_error", {}).get(sport_u)
+
+        # If ESPN returned no events (e.g. datacenter IP block/timeout or unpopulated tournament
+        # date) and The Odds API is connected, recover real live/upcoming games for that date.
+        if not events and self.odds.enabled:
+            odds_events = self._events_from_odds_api(
+                sport_u, target_date=clean_date, force_refresh=False
+            )
+            if odds_events:
+                events = odds_events
+                is_offline = False
+                espn_err = None
+
+        self._last_feed_offline[sport_u] = is_offline
+        if espn_err:
+            self._last_feed_errors[sport_u] = str(espn_err)
+        else:
+            self._last_feed_errors.pop(sport_u, None)
+
+        pre_cnt = sum(1 for e in events if e.get("state") == "PRE")
+        in_cnt = sum(1 for e in events if e.get("state") == "IN")
+        post_cnt = sum(1 for e in events if e.get("state") == "POST")
+        self._last_slate_counts[sport_u] = {"pre": pre_cnt, "in": in_cnt, "post": post_cnt}
+        self._last_completed_events_count[sport_u] = post_cnt
 
         if mode_l == "live":
             return [e for e in events if e.get("state") == "IN"]
@@ -637,9 +792,6 @@ class ModelHub:
 
         # Only fall back to local archive/offline fixtures when ESPN was actually unreachable;
         # a valid HTTP 200 with 0 games on a date is an empty slate, not an offline error.
-        is_offline = bool(
-            getattr(self.espn, "last_scoreboard_offline", {}).get(sport_u, False)
-        )
         if not is_offline:
             return []
 
@@ -783,7 +935,7 @@ class ModelHub:
         eff_bankroll = bankroll if bankroll is not None else self.settings.bankroll
         clean_date = validate_iso_date(target_date)
         slate_date = clean_date or current_sports_day()
-        self._last_completed_events_count = {}
+        self._reset_slate_diagnostics()
 
         overrides = self.db.get_line_overrides()
         sports = ["NFL", "NBA"] if sport.lower() == "all" else [sport.upper()]
@@ -847,7 +999,7 @@ class ModelHub:
                 mkt = dict(ev.get("market", {}) or {})
 
                 live_box_players: dict[str, dict[str, Any]] | None = None
-                if is_live:
+                if is_live and not ev_id.startswith("odds:"):
                     summary_data = self.espn.fetch_live_boxscore(
                         sp, ev_id, force_refresh=fresh
                     )
@@ -2183,7 +2335,7 @@ class ModelHub:
         eff_fee = self.settings.default_fee_dollars
         clean_date = validate_iso_date(target_date)
         slate_date = clean_date or current_sports_day()
-        self._last_completed_events_count = {}
+        self._reset_slate_diagnostics()
 
         sports = ["NFL", "NBA"] if sport.lower() == "all" else [sport.upper()]
         book_f = book_filter.lower()
@@ -2287,7 +2439,7 @@ class ModelHub:
                 mkt = dict(ev.get("market", {}) or {})
 
                 live_box_players: dict[str, dict[str, Any]] | None = None
-                if is_live:
+                if is_live and not ev_id.startswith("odds:"):
                     summary_data = self.espn.fetch_live_boxscore(sp, ev_id, force_refresh=fresh)
                     live_box_players = summary_data.get("players") or {}
                     if ev.get("live_win_prob") is None and summary_data.get("live_win_prob") is not None:
@@ -3447,7 +3599,7 @@ class ModelHub:
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "slate_date": clean_date,
             "games_count": len(games_seen),
-            "completed_games_count": sum(self._last_completed_events_count.values()),
+            **self.get_slate_diagnostics(),
             "total_candidates": len(picks_all),
             "count": len(visible_picks),
             "live_count": sum(1 for p in visible_picks if p.get("game_state") == "LIVE"),

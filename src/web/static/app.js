@@ -26,7 +26,11 @@ const state = {
   sbSlate: null,
   totalCandidates: 0,
   gamesCount: 0,
+  pregameGamesCount: 0,
+  liveGamesCount: 0,
   completedGamesCount: 0,
+  feedOffline: false,
+  feedError: null,
   trades: [],
   lastLedgerSummary: null,
   lastCalcEval: null,
@@ -1065,9 +1069,11 @@ function formatSlateDateLabel(isoDate, { compact = false } = {}) {
   if (!isValidFilterDate(isoDate)) return '';
   const [y, mo, d] = isoDate.split('-').map(Number);
   const dt = new Date(y, mo - 1, d);
-  return compact
-    ? dt.toLocaleDateString([], { month: 'short', day: 'numeric' })
-    : dt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  const showYear = y !== new Date().getFullYear();
+  if (compact) {
+    return dt.toLocaleDateString([], showYear ? { month: 'short', day: 'numeric', year: '2-digit' } : { month: 'short', day: 'numeric' });
+  }
+  return dt.toLocaleDateString([], showYear ? { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' } : { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
 function syncDateFilterUI() {
@@ -1197,6 +1203,10 @@ function setPicksBusy(busy) {
 }
 
 async function loadPicks() {
+  if (dateDebounceTimer) {
+    clearTimeout(dateDebounceTimer);
+    dateDebounceTimer = null;
+  }
   const minProb = parseFloat(document.getElementById('filter-min-prob').value) / 100;
   const minEdge = parseFloat(document.getElementById('filter-min-edge').value) / 100;
   const showAll = document.getElementById('filter-show-all').checked;
@@ -1249,7 +1259,11 @@ async function loadPicks() {
       state.picks = data.picks || [];
       state.totalCandidates = Number(data.total_candidates ?? state.picks.length);
       state.gamesCount = Number(data.games_count ?? 0);
+      state.pregameGamesCount = Number(data.pregame_games_count ?? 0);
+      state.liveGamesCount = Number(data.live_games_count ?? 0);
       state.completedGamesCount = Number(data.completed_games_count ?? 0);
+      state.feedOffline = Boolean(data.feed_offline);
+      state.feedError = data.feed_error || null;
 
       const showFdNotice = !data.has_fanduel_odds && !data.odds_api_connected;
       document.getElementById('sb-fanduel-notice').hidden = !showFdNotice;
@@ -1286,7 +1300,11 @@ async function loadPicks() {
     state.picks = data.picks || [];
     state.totalCandidates = Number(data.total_candidates ?? state.picks.length);
     state.gamesCount = Number(data.games_count ?? 0);
+    state.pregameGamesCount = Number(data.pregame_games_count ?? 0);
+    state.liveGamesCount = Number(data.live_games_count ?? 0);
     state.completedGamesCount = Number(data.completed_games_count ?? 0);
+    state.feedOffline = Boolean(data.feed_offline);
+    state.feedError = data.feed_error || null;
     if (data.odds_quota) {
       updateOddsApiPill(Boolean(data.odds_api_connected), Number(state.serverConfig.sharp_events_cached || 0), data.odds_quota);
     }
@@ -1727,6 +1745,19 @@ function bindPicksDelegation(container) {
     const clearDateAction = e.target.closest('.clear-date-action');
     if (clearDateAction && container.contains(clearDateAction)) {
       clearDateFilter();
+      return;
+    }
+    const retryAction = e.target.closest('.retry-refresh-action');
+    if (retryAction && container.contains(retryAction)) {
+      refreshLiveLines(false);
+      return;
+    }
+    const switchAllAction = e.target.closest('.switch-mode-all-action');
+    if (switchAllAction && container.contains(switchAllAction)) {
+      state.mode = 'all';
+      const allBtn = document.getElementById('seg-mode-all');
+      if (allBtn) setSegActive(document.querySelectorAll('[data-seg="mode"]'), allBtn);
+      loadPicks();
     }
   });
 
@@ -1894,9 +1925,28 @@ function renderPicks() {
     let title = 'No matching lines';
     let hint = '';
     let showClearDate = false;
+    let showRetry = false;
+    let showSwitchAll = false;
 
     if (state.searchQuery) {
       hint = `No lines matching "${state.searchQuery}". Clear the search box to see all active lines.`;
+    } else if ((state.feedOffline || state.feedError) && state.gamesCount === 0) {
+      title = 'Live scoreboard feed unavailable';
+      hint = state.feedError
+        ? `Could not load ${sportLabel} scoreboard${activeDate ? ` for ${dateLabel}` : ''} (${state.feedError}). Click Refresh to retry.`
+        : `Could not reach ESPN scoreboard${activeDate ? ` for ${dateLabel}` : ''}. Click Refresh to retry.`;
+      showRetry = true;
+      showClearDate = Boolean(activeDate);
+    } else if (state.mode === 'pregame' && state.gamesCount === 0 && state.liveGamesCount > 0) {
+      const gw = state.liveGamesCount === 1 ? 'game is' : 'games are';
+      title = `Live ${sportLabel} games in progress${activeDate ? ` (${dateLabel})` : ''}`;
+      hint = `${state.liveGamesCount} ${sportLabel} ${gw} already live${activeDate ? ` on ${dateLabel}` : ''} with no unstarted pre-game matchups remaining. Switch timing to "All" or "Live".`;
+      showSwitchAll = true;
+    } else if (state.mode === 'live' && state.gamesCount === 0 && state.pregameGamesCount > 0) {
+      const gw = state.pregameGamesCount === 1 ? 'game has' : 'games have';
+      title = `No live ${sportLabel} games yet${activeDate ? ` (${dateLabel})` : ''}`;
+      hint = `${state.pregameGamesCount} upcoming ${sportLabel} ${gw} not tipped off yet${activeDate ? ` on ${dateLabel}` : ''}. Switch timing to "All" or "Pre-Game".`;
+      showSwitchAll = true;
     } else if (activeDate && state.gamesCount === 0 && state.completedGamesCount > 0) {
       const gw = state.completedGamesCount === 1 ? 'game' : 'games';
       title = `Slate completed for ${dateLabel}`;
@@ -1915,12 +1965,24 @@ function renderPicks() {
       hint = 'Open "Filters" to lower thresholds, enable "Show PASS lines", or click Refresh to pull latest lines.';
     }
 
-    const actionHtml = showClearDate
-      ? '<div style="margin-top:0.75rem;"><button type="button" class="btn btn-secondary btn-sm clear-date-action">Show upcoming slate</button></div>'
+    const actionBtns = [];
+    const inlineBtns = [];
+    if (showRetry) {
+      actionBtns.push('<button type="button" class="btn btn-primary btn-sm retry-refresh-action">Retry Refresh</button>');
+      inlineBtns.push('<button type="button" class="link-btn retry-refresh-action">Retry Refresh</button>');
+    }
+    if (showSwitchAll) {
+      actionBtns.push('<button type="button" class="btn btn-primary btn-sm switch-mode-all-action">Switch to All</button>');
+      inlineBtns.push('<button type="button" class="link-btn switch-mode-all-action">Switch to All</button>');
+    }
+    if (showClearDate) {
+      actionBtns.push('<button type="button" class="btn btn-secondary btn-sm clear-date-action">Show upcoming slate</button>');
+      inlineBtns.push('<button type="button" class="link-btn clear-date-action">Show upcoming slate</button>');
+    }
+    const actionHtml = actionBtns.length
+      ? `<div style="margin-top:0.75rem;display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem;">${actionBtns.join('')}</div>`
       : '';
-    const inlineActionHtml = showClearDate
-      ? ' <button type="button" class="link-btn clear-date-action">Show upcoming slate</button>'
-      : '';
+    const inlineActionHtml = inlineBtns.length ? ` ${inlineBtns.join(' · ')}` : '';
 
     grid.innerHTML = `<div class="empty-state"><h3>${escapeHtml(title)}</h3><p>${escapeHtml(hint)}</p>${actionHtml}</div>`;
     tbody.innerHTML = `<tr><td colspan="10" class="table-empty">${escapeHtml(hint)}${inlineActionHtml}</td></tr>`;
@@ -3427,13 +3489,21 @@ async function refreshLiveLines(silent = false) {
   label.textContent = 'Refreshing';
 
   try {
-    await apiJson(`/api/refresh-live?${qs.toString()}`, { method: 'POST' });
+    const refData = await apiJson(`/api/refresh-live?${qs.toString()}`, { method: 'POST' });
     lastLiveRefreshAt = Date.now();
     await loadServerConfig();
     await loadPicks();
     if (!document.getElementById('panel-ledger').hidden) await loadLedger();
     if (!silent) {
-      showBanner('Live scoreboards, box scores, injuries, and lines refreshed.');
+      const refMap = (refData && refData.refreshed) || {};
+      const sbErrs = ['nfl', 'nba']
+        .map((k) => (refMap[k] && refMap[k].scoreboard_error ? `${k.toUpperCase()}: ${refMap[k].scoreboard_error}` : null))
+        .filter(Boolean);
+      if (sbErrs.length && state.gamesCount === 0) {
+        showBanner(`ESPN scoreboard warning (${sbErrs.join('; ')})`, true);
+      } else {
+        showBanner('Live scoreboards, box scores, injuries, and lines refreshed.');
+      }
     }
   } catch (err) {
     if (!silent) reportError('Live refresh error', err);
