@@ -724,12 +724,20 @@ class ModelHub:
                     "indoor": indoor,
                     "temp_f": 70.0 if indoor else 64.0,
                     "has_espn_temp": False,
-                    "wind_mph": 0.0 if indoor else 5.0,
+                    "wind_mph": 0.0,
+                    "has_espn_wind": False,
+                    "wind_gust_mph": 0.0,
                     "weather_condition": "",
+                    "precip_in": 0.0,
                     "precip_prob": 0.0,
                     "market": {},
                 }
             )
+        if sport_u == "NFL" and out:
+            self.espn.enrich_nfl_weather(out, force_refresh=force_refresh)
+            for ev_item in out:
+                if not ev_item.get("indoor") and float(ev_item.get("wind_mph") or 0.0) <= 0.0:
+                    ev_item["wind_mph"] = 5.0
         return out
 
     def _get_upcoming_events(
@@ -1095,23 +1103,32 @@ class ModelHub:
                         total_line=eff_total_line,
                         is_indoor=bool(ev.get("indoor", False)),
                         wind_mph=_num_or(ev.get("wind_mph"), 5.0),
+                        wind_gust_mph=_num_or(ev.get("wind_gust_mph"), 0.0),
                         temp_f=_num_or(ev.get("temp_f"), 65.0),
                         weather_condition=str(ev.get("weather_condition") or ""),
                         precip_prob=_num_or(ev.get("precip_prob"), 0.0),
+                        precip_in=_num_or(ev.get("precip_in"), 0.0),
                         injuries_by_team=injuries,
                         live_state=ev if is_live else None,
+                    )
+                    prop_exp_total = (
+                        0.50 * gpred.expected_total + 0.50 * float(eff_total_line)
+                        if eff_total_line is not None
+                        else gpred.expected_total
                     )
                     prop_preds = (
                         self.props_engine.project_nfl_game_props(
                             home_team=h,
                             away_team=a,
                             expected_spread=gpred.spread_line,
-                            expected_total=gpred.expected_total,
+                            expected_total=prop_exp_total,
                             is_indoor=bool(ev.get("indoor", False)),
                             wind_mph=_num_or(ev.get("wind_mph"), 5.0),
+                            wind_gust_mph=_num_or(ev.get("wind_gust_mph"), 0.0),
                             temp_f=_num_or(ev.get("temp_f"), 65.0),
                             weather_condition=str(ev.get("weather_condition") or ""),
                             precip_prob=_num_or(ev.get("precip_prob"), 0.0),
+                            precip_in=_num_or(ev.get("precip_in"), 0.0),
                             injuries_by_team=injuries,
                             custom_lines=custom_prop_lines or None,
                             live_prop_markets=live_prop_mkts,
@@ -2538,30 +2555,40 @@ class ModelHub:
 
                 inj_notes = self._format_injury_summary(injuries, h, a)
                 if sp == "NFL":
+                    sb_total_line = mkt.get("total_line")
                     gpred = self.nfl_model.predict_matchup(
                         home_team=h,
                         away_team=a,
                         spread_line=mkt.get("home_spread"),
-                        total_line=mkt.get("total_line"),
+                        total_line=sb_total_line,
                         is_indoor=bool(ev.get("indoor", False)),
                         wind_mph=_num_or(ev.get("wind_mph"), 5.0),
+                        wind_gust_mph=_num_or(ev.get("wind_gust_mph"), 0.0),
                         temp_f=_num_or(ev.get("temp_f"), 65.0),
                         weather_condition=str(ev.get("weather_condition") or ""),
                         precip_prob=_num_or(ev.get("precip_prob"), 0.0),
+                        precip_in=_num_or(ev.get("precip_in"), 0.0),
                         injuries_by_team=injuries,
                         live_state=ev if is_live else None,
+                    )
+                    prop_exp_total = (
+                        0.50 * gpred.expected_total + 0.50 * float(sb_total_line)
+                        if sb_total_line is not None
+                        else gpred.expected_total
                     )
                     prop_preds = (
                         self.props_engine.project_nfl_game_props(
                             home_team=h,
                             away_team=a,
                             expected_spread=gpred.spread_line,
-                            expected_total=gpred.expected_total,
+                            expected_total=prop_exp_total,
                             is_indoor=bool(ev.get("indoor", False)),
                             wind_mph=_num_or(ev.get("wind_mph"), 5.0),
+                            wind_gust_mph=_num_or(ev.get("wind_gust_mph"), 0.0),
                             temp_f=_num_or(ev.get("temp_f"), 65.0),
                             weather_condition=str(ev.get("weather_condition") or ""),
                             precip_prob=_num_or(ev.get("precip_prob"), 0.0),
+                            precip_in=_num_or(ev.get("precip_in"), 0.0),
                             injuries_by_team=injuries,
                             live_prop_markets=live_prop_mkts,
                             live_state=ev if is_live else None,

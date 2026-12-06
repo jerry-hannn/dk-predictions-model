@@ -538,3 +538,176 @@ def test_polarity_ordering_and_outweighed_headwinds() -> None:
     assert "below" in tot_drivers[0].lower()
     assert any("outweigh" in d.lower() and "indoors" in d.lower() for d in tot_drivers)
 
+
+def test_nfl_weather_game_window_enrichment_and_odds_api_fallback(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    import src.data.espn_client as espn_mod
+
+    ko_dt = (datetime.now(timezone.utc) + timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
+    ko_iso = ko_dt.strftime("%Y-%m-%dT%H:00:00Z")
+    hours = [(ko_dt + timedelta(hours=i)).strftime("%Y-%m-%dT%H:00") for i in range(5)]
+
+    class _FakeResp:
+        def json(self):
+            return {
+                "hourly": {
+                    "time": hours,
+                    "temperature_2m": [50.5, 50.2, 49.8, 48.0, 47.0],
+                    "wind_speed_10m": [10.0, 11.0, 11.5, 19.0, 15.0],
+                    "wind_gusts_10m": [20.0, 21.0, 24.0, 36.5, 28.0],
+                    "precipitation": [0.12, 0.09, 0.03, 0.08, 0.0],
+                    "precipitation_probability": [92, 95, 88, 76, 40],
+                    "weather_code": [3, 61, 63, 61, 3],
+                }
+            }
+
+    monkeypatch.setattr(espn_mod, "http_get", lambda *a, **kw: _FakeResp())
+    client = ESPNClient()
+
+    # 1. Generic ESPN "Mostly Cloudy" + non-zero wind must STILL be enriched & overridden by Rain + Q4 gusts
+    ev_cloudy = {
+        "sport": "NFL",
+        "home_abbr": "CHI",
+        "away_abbr": "JAX",
+        "start_time": ko_iso,
+        "state": "PRE",
+        "indoor": False,
+        "temp_f": 51.0,
+        "has_espn_temp": True,
+        "wind_mph": 8.0,
+        "has_espn_wind": True,
+        "wind_gust_mph": 0.0,
+        "weather_condition": "Mostly Cloudy",
+        "precip_in": 0.0,
+        "precip_prob": 0.0,
+    }
+    client.enrich_nfl_weather([ev_cloudy], force_refresh=True)
+    assert ev_cloudy["weather_condition"] == "Rain"
+    assert ev_cloudy["wind_mph"] >= 14.5  # Q4 19 mph wind captured in game window
+    assert ev_cloudy["wind_gust_mph"] == 36.5
+    assert ev_cloudy["precip_in"] >= 0.25  # 0.12 + 0.09 + 0.03 + 0.5*0.08 = 0.28 in
+    assert ev_cloudy["precip_prob"] == 95.0
+
+    # 2. Severe ESPN label ("Heavy Rain") is preserved when Open-Meteo reports a milder label
+    ev_heavy = dict(ev_cloudy, weather_condition="Heavy Rain")
+    client.enrich_nfl_weather([ev_heavy], force_refresh=False)
+    assert ev_heavy["weather_condition"] == "Heavy Rain"
+
+    # 3. Odds API fallback NFL events also receive Open-Meteo weather enrichment
+    hub = ModelHub()
+    monkeypatch.setattr(hub.odds, "api_keys", ["test-key"])
+    monkeypatch.setattr(
+        hub.odds,
+        "fetch_game_odds",
+        lambda sport, force_refresh=False: [
+            {
+                "id": "odds_jax_chi",
+                "home_team": "Chicago Bears",
+                "away_team": "Jacksonville Jaguars",
+                "commence_time": ko_iso,
+            }
+        ],
+    )
+    fb_events = hub._events_from_odds_api("NFL", force_refresh=True)
+    assert len(fb_events) == 1
+    assert fb_events[0]["weather_condition"] == "Rain"
+    assert fb_events[0]["wind_gust_mph"] == 36.5
+    assert fb_events[0]["precip_in"] >= 0.25
+
+
+def test_calibrated_rain_wind_gust_penalties_and_live_weather_reasoning() -> None:
+    nfl_logs = NFLLoader().load_player_logs()
+    nba_logs = NBALoader().load_player_logs()
+    props_engine = PlayerPropsEngine()
+    props_engine.fit(nfl_logs, nba_logs)
+
+    nfl_model = NFLGameModel()
+    nfl_model.fit(NFLLoader().load_schedules())
+
+    # Game total: heavy rain + 33 mph gusts (KC@BUF W12 regime) drops total far more than light drizzle
+    tot_clear = nfl_model.predict_matchup(
+        home_team="BUF", away_team="KC", is_indoor=False, wind_mph=5.0, temp_f=60.0, weather_condition="Clear"
+    )
+    tot_drizzle = nfl_model.predict_matchup(
+        home_team="BUF", away_team="KC", is_indoor=False, wind_mph=6.0, temp_f=52.0,
+        weather_condition="Light Rain", precip_in=0.04,
+    )
+    tot_storm = nfl_model.predict_matchup(
+        home_team="BUF", away_team="KC", is_indoor=False, wind_mph=15.0, wind_gust_mph=33.0,
+        temp_f=36.0, weather_condition="Heavy Rain", precip_prob=100.0, precip_in=1.0,
+    )
+    assert tot_clear.expected_total > tot_drizzle.expected_total > tot_storm.expected_total
+    assert tot_clear.expected_total - tot_storm.expected_total >= 5.5
+    _assert_plain_sentences(tot_storm.drivers, "NFL heavy rain + gusts game")
+    assert any("gust" in d.lower() and "rain" in d.lower() for d in tot_storm.drivers)
+
+    # Player props: passing yards & passing TDs scale realistically with rain intensity + gusts
+    mkt = {
+        ("patrick mahomes", "passing_yards"): {"line": 232.5, "over_prob": 0.50, "dk_over_prob": 0.50, "source": "DraftKings"},
+        ("patrick mahomes", "passing_tds"): {"line": 1.5, "over_prob": 0.50, "dk_over_prob": 0.50, "source": "DraftKings"},
+    }
+    p_clear = props_engine.project_nfl_game_props(
+        home_team="BUF", away_team="KC", expected_spread=-3.0, expected_total=45.5,
+        is_indoor=False, wind_mph=5.0, temp_f=60.0, weather_condition="Clear",
+        live_prop_markets=mkt,
+    )
+    p_drizzle = props_engine.project_nfl_game_props(
+        home_team="BUF", away_team="KC", expected_spread=-3.0, expected_total=45.5,
+        is_indoor=False, wind_mph=6.0, temp_f=52.0, weather_condition="Light Rain", precip_in=0.04,
+        live_prop_markets=mkt,
+    )
+    p_storm = props_engine.project_nfl_game_props(
+        home_team="BUF", away_team="KC", expected_spread=-3.0, expected_total=45.5,
+        is_indoor=False, wind_mph=15.0, wind_gust_mph=33.0, temp_f=36.0,
+        weather_condition="Heavy Rain", precip_prob=100.0, precip_in=1.0,
+        live_prop_markets=mkt,
+    )
+
+    def _get(props, name, col):
+        return next(p for p in props if p.player_name == name and p.prop_type == col)
+
+    pm_yds_clear = _get(p_clear, "Patrick Mahomes", "passing_yards")
+    pm_yds_drizzle = _get(p_drizzle, "Patrick Mahomes", "passing_yards")
+    pm_yds_storm = _get(p_storm, "Patrick Mahomes", "passing_yards")
+    pm_td_clear = _get(p_clear, "Patrick Mahomes", "passing_tds")
+    pm_td_storm = _get(p_storm, "Patrick Mahomes", "passing_tds")
+
+    # Drizzle is mild (~4%), storm (heavy rain + 33 mph gusts) is ~20-26% cut on passing yards
+    drizzle_ratio = pm_yds_drizzle.projected_mean / pm_yds_clear.projected_mean
+    storm_yds_ratio = pm_yds_storm.projected_mean / pm_yds_clear.projected_mean
+    storm_td_ratio = pm_td_storm.projected_mean / pm_td_clear.projected_mean
+    assert 0.93 <= drizzle_ratio <= 0.98
+    assert 0.72 <= storm_yds_ratio <= 0.80
+    # Passing TDs take a steeper weather hit than passing yards
+    assert storm_td_ratio < storm_yds_ratio
+    _assert_plain_sentences(pm_yds_storm.drivers, "NFL storm passing yards")
+    assert any("rain" in d.lower() and "gust" in d.lower() for d in pm_yds_storm.drivers)
+
+    # Live in-game NFL passing prop in rain + gusts still includes weather in its reasoning
+    p_live_storm = props_engine.project_nfl_game_props(
+        home_team="BUF", away_team="KC", expected_spread=-3.0, expected_total=43.0,
+        is_indoor=False, wind_mph=15.0, wind_gust_mph=33.0, temp_f=36.0,
+        weather_condition="Heavy Rain", precip_prob=100.0, precip_in=1.0,
+        live_state={
+            "state": "IN",
+            "period": 2,
+            "remaining_minutes": 36.0,
+            "home_score": 7,
+            "away_score": 3,
+        },
+        live_boxscore={
+            "patrick mahomes": {
+                "player_name": "Patrick Mahomes",
+                "team": "KC",
+                "passing_yards": 62.0,
+                "passing_tds": 0.0,
+                "rushing_yards": 8.0,
+            }
+        },
+        live_prop_markets=mkt,
+    )
+    pm_live = _get(p_live_storm, "Patrick Mahomes", "passing_yards")
+    _assert_plain_sentences(pm_live.drivers, "NFL live storm passing yards")
+    assert any("rain" in d.lower() and "gust" in d.lower() for d in pm_live.drivers)
+
+

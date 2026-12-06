@@ -184,6 +184,24 @@ def _wmo_code_to_condition(code: int | None) -> str:
     return ""
 
 
+def _weather_condition_severity(cond: str) -> int:
+    """Rank weather condition labels so precipitation overrides generic ESPN 'Cloudy'/'Clear' strings."""
+    c = str(cond or "").strip().lower()
+    if not c:
+        return 0
+    if any(k in c for k in ("blizzard", "snow", "flurr", "sleet")):
+        return 6
+    if any(k in c for k in ("thunderstorm", "heavy rain", "downpour", "freezing rain")):
+        return 5
+    if any(k in c for k in ("light rain", "drizzle", "mist")):
+        return 3
+    if any(k in c for k in ("rain", "shower", "storm")):
+        return 4
+    if "fog" in c:
+        return 2
+    return 1
+
+
 def _parse_american_str(val: Any) -> float | None:
     """Parse American odds values like '-118', '+114', 'EVEN', or numeric -110."""
     if val is None or isinstance(val, bool):
@@ -529,44 +547,77 @@ class ESPNClient:
                     seen_ids.add(ev_id)
                     normalized_events.append(parsed)
 
-        # Enrich outdoor NFL games missing wind/condition data using free kickoff weather forecasts
+        # Enrich all outdoor PRE/IN NFL games with full game-window forecasts (wind, gusts, rainfall, condition)
         if sport_u == "NFL":
-            need_wx = [
-                ev
-                for ev in normalized_events
-                if not ev.get("indoor", False)
-                and ev.get("state") in ("PRE", "IN")
-                and (not ev.get("weather_condition") or float(ev.get("wind_mph") or 0.0) <= 0.0)
-            ]
-            if need_wx:
-                def _enrich_wx(ev_item: dict[str, Any]) -> None:
-                    fc = self.fetch_nfl_weather_forecast(
-                        str(ev_item.get("home_abbr", "")),
-                        str(ev_item.get("start_time", "")),
-                        force_refresh=force_refresh,
-                    )
-                    if not fc:
-                        return
-                    if not ev_item.get("has_espn_temp") and fc.get("temp_f") is not None:
-                        ev_item["temp_f"] = fc["temp_f"]
-                    if float(ev_item.get("wind_mph") or 0.0) <= 0.0 and fc.get("wind_mph") is not None:
-                        ev_item["wind_mph"] = fc["wind_mph"]
-                    if not ev_item.get("weather_condition") and fc.get("weather_condition"):
-                        ev_item["weather_condition"] = fc["weather_condition"]
-                    if float(ev_item.get("precip_prob") or 0.0) <= 0.0 and fc.get("precip_prob") is not None:
-                        ev_item["precip_prob"] = fc["precip_prob"]
-
-                with ThreadPoolExecutor(max_workers=min(6, len(need_wx))) as pool:
-                    list(pool.map(_enrich_wx, need_wx))
+            self.enrich_nfl_weather(normalized_events, force_refresh=force_refresh)
 
         return normalized_events
+
+    def enrich_nfl_weather(
+        self, events: list[dict[str, Any]], force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        """
+        Enrich outdoor PRE/IN NFL events with Open-Meteo game-window weather forecasts
+        (temperature, sustained wind, peak wind gusts, 3-hour precipitation inches,
+        precipitation probability, and worst-case condition).
+
+        Safe to call on both ESPN scoreboard events and Odds API fallback events:
+        - Always overrides generic ESPN labels like 'Cloudy' or 'Clear' when Open-Meteo
+          reports rain, snow, or storms during the game window.
+        - Preserves more severe ESPN labels if ESPN already reports heavy rain/snow.
+        """
+        need_wx = [
+            ev
+            for ev in events
+            if str(ev.get("sport", "")).upper() == "NFL"
+            and not ev.get("indoor", False)
+            and ev.get("state") in ("PRE", "IN")
+        ]
+        if not need_wx:
+            return events
+
+        def _enrich_wx(ev_item: dict[str, Any]) -> None:
+            fc = self.fetch_nfl_weather_forecast(
+                str(ev_item.get("home_abbr", "")),
+                str(ev_item.get("start_time", "")),
+                force_refresh=force_refresh,
+            )
+            if not fc:
+                return
+            if not ev_item.get("has_espn_temp") and fc.get("temp_f") is not None:
+                ev_item["temp_f"] = fc["temp_f"]
+            if fc.get("wind_mph") is not None:
+                fc_wind = float(fc["wind_mph"])
+                cur_wind = float(ev_item.get("wind_mph") or 0.0)
+                if not ev_item.get("has_espn_wind") or cur_wind <= 0.0:
+                    ev_item["wind_mph"] = fc_wind
+                else:
+                    ev_item["wind_mph"] = round(max(cur_wind, fc_wind), 1)
+            if fc.get("wind_gust_mph") is not None:
+                cur_gust = float(ev_item.get("wind_gust_mph") or 0.0)
+                ev_item["wind_gust_mph"] = round(max(cur_gust, float(fc["wind_gust_mph"])), 1)
+            if fc.get("precip_in") is not None:
+                cur_pin = float(ev_item.get("precip_in") or 0.0)
+                ev_item["precip_in"] = round(max(cur_pin, float(fc["precip_in"])), 3)
+            if fc.get("precip_prob") is not None:
+                cur_pp = float(ev_item.get("precip_prob") or 0.0)
+                ev_item["precip_prob"] = round(max(cur_pp, float(fc["precip_prob"])), 1)
+            fc_cond = str(fc.get("weather_condition") or "").strip()
+            cur_cond = str(ev_item.get("weather_condition") or "").strip()
+            if fc_cond and _weather_condition_severity(fc_cond) > _weather_condition_severity(cur_cond):
+                ev_item["weather_condition"] = fc_cond
+
+        with ThreadPoolExecutor(max_workers=min(6, len(need_wx))) as pool:
+            list(pool.map(_enrich_wx, need_wx))
+        return events
 
     def fetch_nfl_weather_forecast(
         self, home_abbr: str, start_time: str, force_refresh: bool = False
     ) -> dict[str, Any] | None:
         """
-        Fetch kickoff-hour temperature (°F), wind speed (mph), precipitation probability,
-        and weather condition for an outdoor NFL stadium via Open-Meteo (zero API key).
+        Fetch game-window (kickoff through Q4, ~3.5 hours) temperature (°F), sustained wind (mph),
+        peak wind gusts (mph), cumulative rainfall (inches), max precipitation probability,
+        and worst-case weather condition for an outdoor NFL stadium via Open-Meteo (zero API key).
         Cached for 3 hours; returns None on dome stadiums, distant dates, or network failure.
         """
         stadium = NFL_STADIUMS.get(str(home_abbr or "").upper())
@@ -590,7 +641,7 @@ class ESPNClient:
             return None
 
         target_hour = ko_utc.replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:00")
-        cache_key = f"wx:nfl:{home_abbr.upper()}:{target_hour}"
+        cache_key = f"wx:nfl:v2:{home_abbr.upper()}:{target_hour}"
         if not force_refresh:
             cached = self.db.get_cache(cache_key)
             if isinstance(cached, dict):
@@ -602,9 +653,13 @@ class ESPNClient:
                 params={
                     "latitude": lat,
                     "longitude": lon,
-                    "hourly": "temperature_2m,wind_speed_10m,precipitation_probability,weather_code",
+                    "hourly": (
+                        "temperature_2m,wind_speed_10m,wind_gusts_10m,"
+                        "precipitation,precipitation_probability,weather_code"
+                    ),
                     "temperature_unit": "fahrenheit",
                     "wind_speed_unit": "mph",
+                    "precipitation_unit": "inch",
                     "timezone": "UTC",
                     "forecast_days": 8,
                 },
@@ -621,19 +676,79 @@ class ESPNClient:
             idx = times.index(target_hour)
             temps = hourly.get("temperature_2m") or []
             winds = hourly.get("wind_speed_10m") or []
+            gusts = hourly.get("wind_gusts_10m") or []
+            precips = hourly.get("precipitation") or []
             pprobs = hourly.get("precipitation_probability") or []
             codes = hourly.get("weather_code") or []
 
-            temp_f = _safe_float(temps[idx], 65.0) if idx < len(temps) else None
-            wind_mph = _safe_float(winds[idx], 0.0) if idx < len(winds) else None
-            precip_prob = _safe_float(pprobs[idx], 0.0) if idx < len(pprobs) else 0.0
-            code = int(codes[idx]) if idx < len(codes) and codes[idx] is not None else None
+            # Inspect full game window: kickoff hour through Q4 (t+0, t+1, t+2, t+3)
+            win_idxs = [i for i in range(idx, min(len(times), idx + 4))]
+            core_idxs = win_idxs[:3] or win_idxs
+
+            win_temps = [
+                _safe_float(temps[i], 65.0)
+                for i in core_idxs
+                if i < len(temps) and temps[i] is not None
+            ]
+            win_winds = [
+                max(0.0, _safe_float(winds[i], 0.0))
+                for i in win_idxs
+                if i < len(winds) and winds[i] is not None
+            ]
+            win_gusts = [
+                max(0.0, _safe_float(gusts[i], 0.0))
+                for i in win_idxs
+                if i < len(gusts) and gusts[i] is not None
+            ]
+            win_pprobs = [
+                max(0.0, min(100.0, _safe_float(pprobs[i], 0.0)))
+                for i in win_idxs
+                if i < len(pprobs) and pprobs[i] is not None
+            ]
+            # Cumulative ~3.5-hour game rainfall: 100% of hours 0..2 + 50% of hour 3 (Q4 finish)
+            precip_in = 0.0
+            for offset, i in enumerate(win_idxs):
+                if i < len(precips) and precips[i] is not None:
+                    w = 0.5 if offset == 3 else 1.0
+                    precip_in += w * max(0.0, _safe_float(precips[i], 0.0))
+
+            temp_f = (sum(win_temps) / len(win_temps)) if win_temps else None
+            # Sustained wind: capture mid/late-game wind fronts without overreacting to a 1-hour spike
+            if win_winds:
+                mean_w = sum(win_winds) / len(win_winds)
+                peak_w = max(win_winds)
+                wind_mph: float | None = max(mean_w, 0.78 * peak_w)
+            else:
+                wind_mph = None
+            wind_gust_mph = max(win_gusts) if win_gusts else 0.0
+            precip_prob = max(win_pprobs) if win_pprobs else 0.0
+
+            best_cond = ""
+            best_sev = 0
+            for i in win_idxs:
+                if i < len(codes) and codes[i] is not None:
+                    c_lbl = _wmo_code_to_condition(int(codes[i]))
+                    sev = _weather_condition_severity(c_lbl)
+                    if sev > best_sev:
+                        best_sev = sev
+                        best_cond = c_lbl
+
+            # Align condition label with cumulative game rainfall intensity (unless snow/storm)
+            if best_sev < 6:
+                if precip_in >= 0.30 and best_sev < 5:
+                    best_cond = "Heavy Rain"
+                elif precip_in >= 0.10 and best_sev < 4:
+                    best_cond = "Rain"
+                elif precip_in >= 0.02 and best_sev < 3:
+                    best_cond = "Light Rain"
 
             out = {
                 "temp_f": round(float(temp_f), 1) if temp_f is not None else None,
                 "wind_mph": round(max(0.0, float(wind_mph)), 1) if wind_mph is not None else None,
+                "wind_gust_mph": round(max(0.0, float(wind_gust_mph)), 1),
+                "precip_in": round(max(0.0, float(precip_in)), 3),
                 "precip_prob": round(max(0.0, min(100.0, float(precip_prob))), 1),
-                "weather_condition": _wmo_code_to_condition(code),
+                "weather_condition": best_cond,
             }
             self.db.set_cache(cache_key, out, ttl_seconds=10800)
             return out
@@ -1357,19 +1472,23 @@ class ESPNClient:
         if not isinstance(weather, dict):
             weather = {}
         wind_mph = 0.0
+        wind_gust_mph = 0.0
         weather_condition = str(weather.get("displayValue") or "").strip() if not indoor else ""
         if not indoor:
-            w_raw = weather.get("windSpeed") or weather.get("gust")
+            w_raw = weather.get("windSpeed")
+            g_raw = weather.get("gust")
+            if g_raw is not None:
+                wind_gust_mph = max(0.0, _safe_float(g_raw, 0.0))
             if w_raw is not None:
-                try:
-                    wind_mph = float(w_raw)
-                except (TypeError, ValueError):
-                    wind_mph = 0.0
+                wind_mph = max(0.0, _safe_float(w_raw, 0.0))
+            elif g_raw is not None:
+                wind_mph = wind_gust_mph
             elif weather_condition:
                 m = re.search(r"(\d+(?:\.\d+)?)\s*mph", weather_condition, re.I)
                 if m:
                     wind_mph = float(m.group(1))
         has_espn_temp = weather.get("temperature") is not None
+        has_espn_wind = (not indoor) and (wind_mph > 0.0)
         # NB: 0°F is a legitimate kickoff temperature; only missing/malformed values default to 68°F
         temp_f = _safe_float(weather.get("temperature"), 68.0)
         cond_low = weather_condition.lower()
@@ -1412,7 +1531,10 @@ class ESPNClient:
             "temp_f": temp_f,
             "has_espn_temp": has_espn_temp,
             "wind_mph": wind_mph,
+            "has_espn_wind": has_espn_wind,
+            "wind_gust_mph": wind_gust_mph,
             "weather_condition": weather_condition,
+            "precip_in": 0.0,
             "precip_prob": precip_prob,
             "market": market_info,
         }

@@ -480,6 +480,136 @@ def build_workload_factor_for_line(
     )
 
 
+def _build_nfl_weather_prop_factor(
+    *,
+    is_indoor: bool,
+    is_air_prop: bool,
+    has_snow: bool,
+    has_heavy_rain: bool,
+    has_rain: bool,
+    has_light_rain: bool,
+    likely_precip: bool,
+    eff_wind: float,
+    eff_gust: float,
+    eff_temp: float,
+    precip_prob: float,
+) -> ReasonFactor | None:
+    """Build a directional weather/environment ReasonFactor for pregame and live NFL props."""
+    if is_indoor:
+        if is_air_prop:
+            return ReasonFactor(
+                text="Playing indoors on fast turf provides a clean environment for the passing game.",
+                clause="playing indoors on fast turf",
+                supports="OVER",
+                scope="PROP",
+                weight=1.9,
+            )
+        return None
+
+    gust_part = f" with {eff_gust:.0f} mph gusts" if eff_gust >= 25.0 else ""
+    if eff_wind >= 10.0 and gust_part:
+        wind_note = f", {eff_wind:.0f} mph winds{gust_part}"
+    elif eff_wind >= 10.0:
+        wind_note = f" and {eff_wind:.0f} mph winds"
+    elif gust_part:
+        wind_note = f" and {eff_gust:.0f} mph gusts"
+    else:
+        wind_note = ""
+
+    if is_air_prop:
+        if has_snow:
+            return ReasonFactor(
+                text=f"Outdoor snow ({eff_temp:.0f}°F{wind_note}) should make throwing and catching tougher.",
+                clause=f"outdoor snow ({eff_temp:.0f}°F{wind_note}) making throwing and catching tougher",
+                supports="UNDER",
+                scope="PROP",
+                weight=4.4,
+            )
+        if has_heavy_rain:
+            return ReasonFactor(
+                text=f"Heavy outdoor rain ({eff_temp:.0f}°F{wind_note}) tends to sharply dampen passing efficiency.",
+                clause=f"heavy outdoor rain ({eff_temp:.0f}°F{wind_note}) sharply dampening passing efficiency",
+                supports="UNDER",
+                scope="PROP",
+                weight=4.2,
+            )
+        if has_rain:
+            return ReasonFactor(
+                text=f"Outdoor rain ({eff_temp:.0f}°F{wind_note}) tends to dampen passing volume and accuracy.",
+                clause=f"outdoor rain ({eff_temp:.0f}°F{wind_note}) dampening passing efficiency",
+                supports="UNDER",
+                scope="PROP",
+                weight=3.8,
+            )
+        if has_light_rain:
+            return ReasonFactor(
+                text=f"Light outdoor rain ({eff_temp:.0f}°F{wind_note}) could slightly dampen passing accuracy.",
+                clause=f"light outdoor rain ({eff_temp:.0f}°F{wind_note}) slightly dampening passing accuracy",
+                supports="UNDER",
+                scope="PROP",
+                weight=2.4,
+            )
+        if likely_precip:
+            return ReasonFactor(
+                text=f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_note}) could limit downfield passing.",
+                clause=f"a {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_note})",
+                supports="UNDER",
+                scope="PROP",
+                weight=2.6,
+            )
+        if eff_wind >= 14.0 or eff_gust >= 26.0:
+            cold_part = f" and {eff_temp:.0f}°F temperatures" if eff_temp <= 38.0 else ""
+            wind_desc = (
+                f"{eff_wind:.0f} mph outdoor winds{gust_part}"
+                if eff_wind >= 12.0
+                else f"{eff_gust:.0f} mph outdoor wind gusts"
+            )
+            return ReasonFactor(
+                text=f"Strong {wind_desc}{cold_part} should limit downfield passing.",
+                clause=f"strong {wind_desc}{cold_part}",
+                supports="UNDER",
+                scope="PROP",
+                weight=3.6,
+            )
+        if eff_temp <= 32.0:
+            return ReasonFactor(
+                text=f"Freezing {eff_temp:.0f}°F outdoor temperatures typically reduce passing efficiency.",
+                clause=f"freezing {eff_temp:.0f}°F outdoor temperatures",
+                supports="UNDER",
+                scope="PROP",
+                weight=2.8,
+            )
+        return None
+
+    # Rushing prop in adverse outdoor weather
+    if has_snow or has_heavy_rain or has_rain or eff_wind >= 15.0 or eff_gust >= 28.0 or eff_temp <= 32.0:
+        cond_bits: list[str] = []
+        if has_snow:
+            cond_bits.append("snow")
+        elif has_heavy_rain:
+            cond_bits.append("heavy rain")
+        elif has_rain:
+            cond_bits.append("rain")
+        if eff_wind >= 14.0:
+            cond_bits.append(f"{eff_wind:.0f} mph winds")
+        if eff_gust >= 28.0:
+            cond_bits.append(f"{eff_gust:.0f} mph gusts")
+        if eff_temp <= 32.0:
+            cond_bits.append(f"{eff_temp:.0f}°F cold")
+        if len(cond_bits) >= 3:
+            cond_desc = ", ".join(cond_bits[:-1]) + f", and {cond_bits[-1]}"
+        else:
+            cond_desc = " and ".join(cond_bits)
+        return ReasonFactor(
+            text=f"Tough outdoor weather ({cond_desc}) typically shifts offenses toward heavier rushing volume.",
+            clause=f"tough outdoor weather ({cond_desc}) favoring heavier rushing volume",
+            supports="OVER",
+            scope="PROP",
+            weight=3.5,
+        )
+    return None
+
+
 class PlayerPropsEngine:
     """Generates calibrated pre-game and live in-play player prop distributions."""
 
@@ -1349,9 +1479,11 @@ class PlayerPropsEngine:
         expected_total: float = 45.5,
         is_indoor: bool = False,
         wind_mph: float = 5.0,
+        wind_gust_mph: float = 0.0,
         temp_f: float = 65.0,
         weather_condition: str = "",
         precip_prob: float = 0.0,
+        precip_in: float = 0.0,
         max_game_order: int | None = None,
         injuries_by_team: dict[str, list[dict[str, Any]]] | None = None,
         custom_lines: dict[tuple[str, str], float] | None = None,
@@ -1380,45 +1512,116 @@ class PlayerPropsEngine:
         )
         max_order = int(logs["game_order"].max())
 
-        # Outdoor NFL weather effects on passing/receiving vs. rushing
-        eff_wind = 0.0 if is_indoor else max(0.0, float(wind_mph))
+        # Empirically calibrated outdoor NFL weather effects (passing/receiving yards,
+        # passing TDs, receptions, and rushing volume) incorporating gusts & rainfall amount.
+        eff_wind = 0.0 if is_indoor else max(0.0, float(wind_mph or 0.0))
+        eff_gust = 0.0 if is_indoor else max(0.0, float(wind_gust_mph or 0.0))
+        eff_wind_impact = max(eff_wind, 0.58 * eff_gust)
         eff_temp = 70.0 if is_indoor else float(temp_f)
+        eff_precip_in = 0.0 if is_indoor else max(0.0, float(precip_in or 0.0))
         cond_low = "" if is_indoor else str(weather_condition or "").strip().lower()
+
         has_snow = (not is_indoor) and any(k in cond_low for k in ("snow", "flurr", "blizzard", "sleet"))
-        has_rain = (not is_indoor) and (not has_snow) and any(
-            k in cond_low for k in ("rain", "shower", "storm", "drizzle")
+        has_heavy_rain = (not is_indoor) and (not has_snow) and (
+            any(k in cond_low for k in ("heavy rain", "thunderstorm", "downpour", "freezing rain"))
+            or eff_precip_in >= 0.30
         )
-        likely_precip = (not is_indoor) and (not has_snow) and (not has_rain) and float(precip_prob or 0.0) >= 60.0
+        is_light_rain_label = any(k in cond_low for k in ("light rain", "drizzle", "mist"))
+        has_rain = (not is_indoor) and (not has_snow) and (not has_heavy_rain) and (
+            eff_precip_in >= 0.10
+            or (
+                any(k in cond_low for k in ("rain", "shower", "storm"))
+                and not is_light_rain_label
+            )
+        )
+        has_light_rain = (
+            (not is_indoor)
+            and (not has_snow)
+            and (not has_heavy_rain)
+            and (not has_rain)
+            and (is_light_rain_label or eff_precip_in >= 0.02)
+        )
+        likely_precip = (
+            (not is_indoor)
+            and (not has_snow)
+            and (not has_heavy_rain)
+            and (not has_rain)
+            and (not has_light_rain)
+            and float(precip_prob or 0.0) >= 60.0
+        )
 
         if is_indoor:
-            env_pass_mult = 1.03
+            env_pass_yds_mult = 1.03
+            env_pass_td_mult = 1.06
+            env_rec_mult = 1.02
             env_rush_mult = 1.00
         else:
-            env_pass_mult = 1.0
+            env_pass_yds_mult = 1.0
+            env_pass_td_mult = 1.0
+            env_rec_mult = 1.0
             env_rush_mult = 1.0
-            if eff_wind >= 18.0:
-                env_pass_mult *= 0.90
-                env_rush_mult *= 1.04
-            elif eff_wind >= 14.0:
-                env_pass_mult *= 0.94
-                env_rush_mult *= 1.02
-            elif eff_wind >= 11.0:
-                env_pass_mult *= 0.97
+
+            # Sustained wind + gust impact (minimal effect below 12 mph; steep drop at 16+ mph)
+            if eff_wind_impact >= 20.0:
+                env_pass_yds_mult *= 0.87
+                env_pass_td_mult *= 0.80
+                env_rec_mult *= 0.91
+                env_rush_mult *= 1.06
+            elif eff_wind_impact >= 16.0:
+                env_pass_yds_mult *= 0.91
+                env_pass_td_mult *= 0.86
+                env_rec_mult *= 0.94
+                env_rush_mult *= 1.03
+            elif eff_wind_impact >= 12.0:
+                env_pass_yds_mult *= 0.96
+                env_pass_td_mult *= 0.92
+                env_rec_mult *= 0.97
                 env_rush_mult *= 1.01
+
+            # Precipitation intensity (passing TDs take ~1.7x the hit of yardage in steady/heavy rain)
             if has_snow:
-                env_pass_mult *= 0.92
+                env_pass_yds_mult *= 0.86
+                env_pass_td_mult *= 0.82
+                env_rec_mult *= 0.90
+                env_rush_mult *= 1.06
+            elif has_heavy_rain:
+                env_pass_yds_mult *= 0.88
+                env_pass_td_mult *= 0.80
+                env_rec_mult *= 0.92
                 env_rush_mult *= 1.03
             elif has_rain:
-                env_pass_mult *= 0.95
-                env_rush_mult *= 1.02
-            elif likely_precip:
-                env_pass_mult *= 0.97
+                env_pass_yds_mult *= 0.91
+                env_pass_td_mult *= 0.84
+                env_rec_mult *= 0.94
+                env_rush_mult *= 1.04
+            elif has_light_rain:
+                env_pass_yds_mult *= 0.96
+                env_pass_td_mult *= 0.94
+                env_rec_mult *= 0.97
                 env_rush_mult *= 1.01
-            if eff_temp <= 32.0:
-                env_pass_mult *= 0.96
+            elif likely_precip:
+                env_pass_yds_mult *= 0.96
+                env_pass_td_mult *= 0.93
+                env_rec_mult *= 0.97
+                env_rush_mult *= 1.01
+
+            # Compound wet + windy/gusty interaction (e.g. steady/heavy rain with strong gusts)
+            if (has_snow or has_heavy_rain or has_rain) and (eff_wind_impact >= 14.0 or eff_gust >= 25.0):
+                env_pass_yds_mult *= 0.95
+                env_pass_td_mult *= 0.92
+                env_rec_mult *= 0.96
                 env_rush_mult *= 1.02
-            env_pass_mult = float(np.clip(env_pass_mult, 0.84, 1.04))
-            env_rush_mult = float(np.clip(env_rush_mult, 0.97, 1.08))
+
+            if eff_temp <= 32.0:
+                env_pass_yds_mult *= 0.97
+                env_pass_td_mult *= 0.96
+                env_rec_mult *= 0.98
+                env_rush_mult *= 1.02
+
+            env_pass_yds_mult = float(np.clip(env_pass_yds_mult, 0.72, 1.04))
+            env_pass_td_mult = float(np.clip(env_pass_td_mult, 0.65, 1.08))
+            env_rec_mult = float(np.clip(env_rec_mult, 0.78, 1.03))
+            env_rush_mult = float(np.clip(env_rush_mult, 0.97, 1.10))
 
         tot_mult = float(np.clip(expected_total / 45.5, 0.90, 1.10))
 
@@ -1755,10 +1958,28 @@ class PlayerPropsEngine:
                     )
                     opp_mult = float(np.clip(raw_opp_f, 0.90, 1.10))
                     is_air_prop = "passing" in col or "receiving" in col or col == "receptions"
-                    if is_air_prop:
-                        script_env = pass_script * env_pass_mult * (1.0 if is_live else tot_mult)
+                    if col == "passing_tds":
+                        script_env = pass_script * env_pass_td_mult * (1.0 if is_live else tot_mult)
+                    elif col == "receptions":
+                        script_env = pass_script * env_rec_mult * (1.0 if is_live else tot_mult)
+                    elif is_air_prop:
+                        script_env = pass_script * env_pass_yds_mult * (1.0 if is_live else tot_mult)
                     else:
                         script_env = rush_script * env_rush_mult * (1.0 if is_live else tot_mult)
+
+                    weather_factor = _build_nfl_weather_prop_factor(
+                        is_indoor=is_indoor,
+                        is_air_prop=is_air_prop,
+                        has_snow=has_snow,
+                        has_heavy_rain=has_heavy_rain,
+                        has_rain=has_rain,
+                        has_light_rain=has_light_rain,
+                        likely_precip=likely_precip,
+                        eff_wind=eff_wind,
+                        eff_gust=eff_gust,
+                        eff_temp=eff_temp,
+                        precip_prob=float(precip_prob or 0.0),
+                    )
 
                     base_std = max(std_val, 0.25 * max(season_avg, shrunk_base))
                     mkt_anchor = 0.60 * season_avg + 0.40 * ewma_val
@@ -1869,6 +2090,8 @@ class PlayerPropsEngine:
                                         weight=3.2,
                                     )
                                 )
+                        if weather_factor is not None:
+                            prop_factors.append(weather_factor)
                         drivers = assemble_side_aware_reasons(
                             primary_reason=primary_driver,
                             picked_side=default_side,
@@ -1972,96 +2195,8 @@ class PlayerPropsEngine:
                             prop_factors.append(pos_def_factor)
 
                         # 2. Outdoor weather or indoor dome environment
-                        if not is_indoor:
-                            if is_air_prop:
-                                if has_snow:
-                                    wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
-                                    prop_factors.append(
-                                        ReasonFactor(
-                                            text=f"Outdoor snow ({eff_temp:.0f}°F{wind_part}) should make throwing and catching tougher.",
-                                            clause=f"outdoor snow ({eff_temp:.0f}°F{wind_part}) making throwing and catching tougher",
-                                            supports="UNDER",
-                                            scope="PROP",
-                                            weight=4.2,
-                                        )
-                                    )
-                                elif has_rain:
-                                    wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
-                                    prop_factors.append(
-                                        ReasonFactor(
-                                            text=f"Outdoor rain ({eff_temp:.0f}°F{wind_part}) tends to dampen passing volume and accuracy.",
-                                            clause=f"outdoor rain ({eff_temp:.0f}°F{wind_part}) dampening passing efficiency",
-                                            supports="UNDER",
-                                            scope="PROP",
-                                            weight=3.6,
-                                        )
-                                    )
-                                elif likely_precip:
-                                    prop_factors.append(
-                                        ReasonFactor(
-                                            text=f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F) could limit downfield passing.",
-                                            clause=f"a {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F)",
-                                            supports="UNDER",
-                                            scope="PROP",
-                                            weight=2.6,
-                                        )
-                                    )
-                                elif eff_wind >= 14.0:
-                                    cold_part = f" and {eff_temp:.0f}°F temperatures" if eff_temp <= 38.0 else ""
-                                    prop_factors.append(
-                                        ReasonFactor(
-                                            text=f"Strong {eff_wind:.0f} mph outdoor winds{cold_part} should limit downfield passing.",
-                                            clause=f"strong {eff_wind:.0f} mph outdoor winds{cold_part}",
-                                            supports="UNDER",
-                                            scope="PROP",
-                                            weight=3.5,
-                                        )
-                                    )
-                                elif eff_temp <= 32.0:
-                                    prop_factors.append(
-                                        ReasonFactor(
-                                            text=f"Freezing {eff_temp:.0f}°F outdoor temperatures typically reduce passing efficiency.",
-                                            clause=f"freezing {eff_temp:.0f}°F outdoor temperatures",
-                                            supports="UNDER",
-                                            scope="PROP",
-                                            weight=2.8,
-                                        )
-                                    )
-                            else:
-                                # Rushing prop in adverse outdoor weather
-                                if has_snow or has_rain or eff_wind >= 15.0 or eff_temp <= 32.0:
-                                    cond_bits = []
-                                    if has_snow:
-                                        cond_bits.append("snow")
-                                    elif has_rain:
-                                        cond_bits.append("rain")
-                                    if eff_wind >= 14.0:
-                                        cond_bits.append(f"{eff_wind:.0f} mph winds")
-                                    if eff_temp <= 32.0:
-                                        cond_bits.append(f"{eff_temp:.0f}°F cold")
-                                    if len(cond_bits) >= 3:
-                                        cond_desc = ", ".join(cond_bits[:-1]) + f", and {cond_bits[-1]}"
-                                    else:
-                                        cond_desc = " and ".join(cond_bits)
-                                    prop_factors.append(
-                                        ReasonFactor(
-                                            text=f"Tough outdoor weather ({cond_desc}) typically shifts offenses toward heavier rushing volume.",
-                                            clause=f"tough outdoor weather ({cond_desc}) favoring heavier rushing volume",
-                                            supports="OVER",
-                                            scope="PROP",
-                                            weight=3.4,
-                                        )
-                                    )
-                        elif is_air_prop:
-                            prop_factors.append(
-                                ReasonFactor(
-                                    text="Playing indoors on fast turf provides a clean environment for the passing game.",
-                                    clause="playing indoors on fast turf",
-                                    supports="OVER",
-                                    scope="PROP",
-                                    weight=1.9,
-                                )
-                            )
+                        if weather_factor is not None:
+                            prop_factors.append(weather_factor)
 
                         # 3. Game total / pregame script context
                         if expected_total >= 48.5:

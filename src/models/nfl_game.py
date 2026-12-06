@@ -300,9 +300,11 @@ class NFLGameModel:
         away_rest: float = 7.0,
         is_indoor: bool = False,
         wind_mph: float = 5.0,
+        wind_gust_mph: float = 0.0,
         temp_f: float = 65.0,
         weather_condition: str = "",
         precip_prob: float = 0.0,
+        precip_in: float = 0.0,
         div_game: bool = False,
         injuries_by_team: dict[str, list[dict[str, Any]]] | None = None,
         live_state: dict[str, Any] | None = None,
@@ -377,8 +379,11 @@ class NFLGameModel:
                         is_long_ir = "injured reserve" in raw_status
                         inj_adj_margin += sign * (0.25 if is_long_ir else 0.45)
 
-        eff_wind = 0.0 if is_indoor else wind_mph
-        eff_temp = 70.0 if is_indoor else temp_f
+        eff_wind = 0.0 if is_indoor else max(0.0, float(wind_mph or 0.0))
+        eff_gust = 0.0 if is_indoor else max(0.0, float(wind_gust_mph or 0.0))
+        eff_wind_impact = max(eff_wind, 0.58 * eff_gust)
+        eff_temp = 70.0 if is_indoor else float(temp_f)
+        eff_precip_in = 0.0 if is_indoor else max(0.0, float(precip_in or 0.0))
         rest_diff = float(np.clip(home_rest - away_rest, -7.0, 8.0))
 
         x_vec = np.array(
@@ -390,7 +395,7 @@ class NFLGameModel:
                     as_["off_ewma"] + hs["def_ewma"] - lg_pts,
                     rest_diff,
                     int(is_indoor),
-                    int(eff_wind >= 15.0),
+                    int(eff_wind_impact >= 15.0),
                     int(eff_temp <= 34.0 and not is_indoor),
                     int(div_game),
                 ]
@@ -414,22 +419,57 @@ class NFLGameModel:
 
         cond_low = str(weather_condition or "").strip().lower()
         has_snow = (not is_indoor) and any(k in cond_low for k in ("snow", "flurr", "blizzard", "sleet"))
-        has_rain = (not is_indoor) and (not has_snow) and any(
-            k in cond_low for k in ("rain", "shower", "storm", "drizzle")
+        has_heavy_rain = (not is_indoor) and (not has_snow) and (
+            any(k in cond_low for k in ("heavy rain", "thunderstorm", "downpour", "freezing rain"))
+            or eff_precip_in >= 0.30
         )
-        likely_precip = (not is_indoor) and (not has_snow) and (not has_rain) and float(precip_prob or 0.0) >= 60.0
+        is_light_rain_label = any(k in cond_low for k in ("light rain", "drizzle", "mist"))
+        has_rain = (not is_indoor) and (not has_snow) and (not has_heavy_rain) and (
+            eff_precip_in >= 0.10
+            or (
+                any(k in cond_low for k in ("rain", "shower", "storm"))
+                and not is_light_rain_label
+            )
+        )
+        has_light_rain = (
+            (not is_indoor)
+            and (not has_snow)
+            and (not has_heavy_rain)
+            and (not has_rain)
+            and (is_light_rain_label or eff_precip_in >= 0.02)
+        )
+        likely_precip = (
+            (not is_indoor)
+            and (not has_snow)
+            and (not has_heavy_rain)
+            and (not has_rain)
+            and (not has_light_rain)
+            and float(precip_prob or 0.0) >= 60.0
+        )
 
+        # Additional non-linear weather total adjustment beyond total_reg's linear wind_speed (-0.21 pts/mph)
         wx_total_adj = 0.0
         if not is_indoor:
             if has_snow:
-                wx_total_adj -= 2.4
+                wx_total_adj -= 3.2
+            elif has_heavy_rain:
+                wx_total_adj -= 2.8
             elif has_rain:
-                wx_total_adj -= 1.6
+                wx_total_adj -= 2.2
+            elif has_light_rain:
+                wx_total_adj -= 1.0
             elif likely_precip:
-                wx_total_adj -= 0.9
-            if 12.0 <= eff_wind < 15.0:
+                wx_total_adj -= 1.1
+
+            if eff_wind_impact >= 20.0:
+                wx_total_adj -= 1.8
+            elif eff_wind_impact >= 15.0:
+                wx_total_adj -= 1.0
+            elif eff_wind_impact >= 12.0:
                 wx_total_adj -= 0.6
-            elif eff_wind >= 20.0:
+
+            # Compound penalty when meaningful precipitation combines with strong wind or heavy gusts
+            if (has_snow or has_heavy_rain or has_rain) and (eff_wind_impact >= 14.0 or eff_gust >= 25.0):
                 wx_total_adj -= 1.0
 
         pre_exp_margin = float(self.margin_reg.predict(x_vec)[0]) + inj_adj_margin
@@ -578,40 +618,69 @@ class NFLGameModel:
             wx_driver = ""
             wx_clause = ""
             wx_weight = 2.0
+            gust_part = f" with {eff_gust:.0f} mph gusts" if eff_gust >= 25.0 else ""
+            if eff_wind >= 10.0 and gust_part:
+                wind_note = f", {eff_wind:.0f} mph winds{gust_part}"
+            elif eff_wind >= 10.0:
+                wind_note = f" and {eff_wind:.0f} mph winds"
+            elif gust_part:
+                wind_note = f" and {eff_gust:.0f} mph gusts"
+            else:
+                wind_note = ""
+
             if has_snow:
-                wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
                 wx_driver = (
-                    f"Outdoor snow ({eff_temp:.0f}°F{wind_part}) should hurt footing and passing, pulling total scoring down."
+                    f"Outdoor snow ({eff_temp:.0f}°F{wind_note}) should hurt footing and passing, pulling total scoring down."
                 )
-                wx_clause = f"outdoor snow ({eff_temp:.0f}°F{wind_part}) tending to suppress scoring"
+                wx_clause = f"outdoor snow ({eff_temp:.0f}°F{wind_note}) tending to suppress scoring"
+                wx_weight = 4.5
+            elif has_heavy_rain:
+                wx_driver = (
+                    f"Heavy outdoor rain ({eff_temp:.0f}°F{wind_note}) makes ball security and passing much tougher, pointing toward lower scoring."
+                )
+                wx_clause = f"heavy outdoor rain ({eff_temp:.0f}°F{wind_note}) tending to suppress scoring"
                 wx_weight = 4.2
             elif has_rain:
-                wind_part = f" and {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
                 wx_driver = (
-                    f"Outdoor rain ({eff_temp:.0f}°F{wind_part}) makes ball security and passing tougher, pointing toward lower scoring."
+                    f"Outdoor rain ({eff_temp:.0f}°F{wind_note}) makes ball security and passing tougher, pointing toward lower scoring."
                 )
-                wx_clause = f"outdoor rain ({eff_temp:.0f}°F{wind_part}) tending to suppress scoring"
-                wx_weight = 3.6
-            elif likely_precip:
-                wind_part = f" with {eff_wind:.0f} mph winds" if eff_wind >= 10.0 else ""
+                wx_clause = f"outdoor rain ({eff_temp:.0f}°F{wind_note}) tending to suppress scoring"
+                wx_weight = 3.8
+            elif has_light_rain:
                 wx_driver = (
-                    f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_part}) could dampen passing and scoring."
+                    f"Light outdoor rain ({eff_temp:.0f}°F{wind_note}) could dampen passing efficiency and scoring."
                 )
-                wx_clause = f"a {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_part})"
+                wx_clause = f"light outdoor rain ({eff_temp:.0f}°F{wind_note}) dampening passing efficiency"
                 wx_weight = 2.5
-            elif eff_wind >= 15.0:
+            elif likely_precip:
+                wx_driver = (
+                    f"A {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_note}) could dampen passing and scoring."
+                )
+                wx_clause = f"a {float(precip_prob):.0f}% chance of wet outdoor weather ({eff_temp:.0f}°F{wind_note})"
+                wx_weight = 2.5
+            elif eff_wind >= 15.0 or eff_gust >= 28.0:
                 cold_part = f" and {eff_temp:.0f}°F temperatures" if eff_temp <= 38.0 else ""
-                wx_driver = (
-                    f"Strong {eff_wind:.0f} mph outdoor winds{cold_part} should make passing tougher and keep scoring lower."
+                wind_desc = (
+                    f"{eff_wind:.0f} mph outdoor winds{gust_part}"
+                    if eff_wind >= 12.0
+                    else f"{eff_gust:.0f} mph outdoor wind gusts"
                 )
-                wx_clause = f"strong {eff_wind:.0f} mph outdoor winds{cold_part}"
-                wx_weight = 3.5
-            elif eff_wind >= 12.0:
                 wx_driver = (
-                    f"Breezy {eff_wind:.0f} mph outdoor winds could modestly limit deep passing."
+                    f"Strong {wind_desc}{cold_part} should make passing tougher and keep scoring lower."
                 )
-                wx_clause = f"breezy {eff_wind:.0f} mph outdoor winds"
-                wx_weight = 1.8
+                wx_clause = f"strong {wind_desc}{cold_part}"
+                wx_weight = 3.6
+            elif eff_wind >= 12.0 or eff_gust >= 24.0:
+                wind_desc = (
+                    f"{eff_wind:.0f} mph outdoor winds{gust_part}"
+                    if eff_wind >= 12.0
+                    else f"{eff_gust:.0f} mph outdoor wind gusts"
+                )
+                wx_driver = (
+                    f"Breezy {wind_desc} could modestly limit deep passing."
+                )
+                wx_clause = f"breezy {wind_desc}"
+                wx_weight = 1.9
             elif eff_temp <= 32.0:
                 wx_driver = (
                     f"Freezing {eff_temp:.0f}°F outdoor temperatures typically tighten offenses and keep scoring lower."
@@ -635,7 +704,7 @@ class NFLGameModel:
                     )
                 )
                 # Surface severe outdoor weather prominently so game totals include it
-                if has_snow or has_rain or eff_wind >= 15.0 or eff_temp <= 32.0:
+                if has_snow or has_heavy_rain or has_rain or eff_wind >= 15.0 or eff_gust >= 28.0 or eff_temp <= 32.0:
                     drivers.insert(1 if is_live else 0, wx_driver)
                 else:
                     drivers.append(wx_driver)
