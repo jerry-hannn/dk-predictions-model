@@ -729,6 +729,7 @@ class ModelHub:
                     "wind_gust_mph": 0.0,
                     "weather_condition": "",
                     "precip_in": 0.0,
+                    "snowfall_in": 0.0,
                     "precip_prob": 0.0,
                     "market": {},
                 }
@@ -1108,6 +1109,7 @@ class ModelHub:
                         weather_condition=str(ev.get("weather_condition") or ""),
                         precip_prob=_num_or(ev.get("precip_prob"), 0.0),
                         precip_in=_num_or(ev.get("precip_in"), 0.0),
+                        snowfall_in=_num_or(ev.get("snowfall_in"), 0.0),
                         injuries_by_team=injuries,
                         live_state=ev if is_live else None,
                     )
@@ -1129,6 +1131,7 @@ class ModelHub:
                             weather_condition=str(ev.get("weather_condition") or ""),
                             precip_prob=_num_or(ev.get("precip_prob"), 0.0),
                             precip_in=_num_or(ev.get("precip_in"), 0.0),
+                            snowfall_in=_num_or(ev.get("snowfall_in"), 0.0),
                             injuries_by_team=injuries,
                             custom_lines=custom_prop_lines or None,
                             live_prop_markets=live_prop_mkts,
@@ -1697,7 +1700,19 @@ class ModelHub:
             )
             dk_over = mkt_over
 
-        mkt_w = (0.68 if is_live else 0.62) if has_real_book else 0.30
+        if has_real_book:
+            if (
+                not is_live
+                and str(ev.get("sport", "")).upper() == "NFL"
+                and getattr(gpred, "weather_underpriced_under", False)
+                and float(gpred.over_prob) < 0.50
+            ):
+                # 25-year study: books price only ~1/5th of rain/extreme-weather scoring drops
+                mkt_w = 0.48
+            else:
+                mkt_w = 0.68 if is_live else 0.62
+        else:
+            mkt_w = 0.30
         blended_over = blend_probabilities(gpred.over_prob, mkt_over, market_weight=mkt_w)
 
         yes_ask, no_ask = _infer_dkex_ask_pair(
@@ -2568,6 +2583,7 @@ class ModelHub:
                         weather_condition=str(ev.get("weather_condition") or ""),
                         precip_prob=_num_or(ev.get("precip_prob"), 0.0),
                         precip_in=_num_or(ev.get("precip_in"), 0.0),
+                        snowfall_in=_num_or(ev.get("snowfall_in"), 0.0),
                         injuries_by_team=injuries,
                         live_state=ev if is_live else None,
                     )
@@ -2589,6 +2605,7 @@ class ModelHub:
                             weather_condition=str(ev.get("weather_condition") or ""),
                             precip_prob=_num_or(ev.get("precip_prob"), 0.0),
                             precip_in=_num_or(ev.get("precip_in"), 0.0),
+                            snowfall_in=_num_or(ev.get("snowfall_in"), 0.0),
                             injuries_by_team=injuries,
                             live_prop_markets=live_prop_mkts,
                             live_state=ev if is_live else None,
@@ -3226,7 +3243,18 @@ class ModelHub:
                             if sharp_tot is not None
                             else (bk_op if bk_op is not None else 0.50)
                         )
-                        blend_ov = blend_probabilities(mod_ov, sh_ov, market_weight=0.62 if sharp_tot is not None else 0.35)
+                        sb_tot_mkt_w = (
+                            0.48
+                            if (
+                                sharp_tot is not None
+                                and not is_live
+                                and sp == "NFL"
+                                and getattr(gpred, "weather_underpriced_under", False)
+                                and float(mod_ov) < 0.50
+                            )
+                            else (0.62 if sharp_tot is not None else 0.35)
+                        )
+                        blend_ov = blend_probabilities(mod_ov, sh_ov, market_weight=sb_tot_mkt_w)
                         for sd, od, p_s, sh_s, lbl in (
                             ("OVER", int(o_od), blend_ov, sh_ov, f"Over {float(t_ln):.1f}"),
                             ("UNDER", int(u_od), 1.0 - blend_ov, 1.0 - sh_ov, f"Under {float(t_ln):.1f}"),

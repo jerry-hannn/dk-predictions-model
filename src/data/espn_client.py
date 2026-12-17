@@ -177,8 +177,10 @@ def _wmo_code_to_condition(code: int | None) -> str:
         return "Freezing Rain"
     if code in (71, 77, 85):
         return "Light Snow"
-    if code in (73, 75, 86):
+    if code == 73:
         return "Snow"
+    if code in (75, 86):
+        return "Heavy Snow"
     if code in (95, 96, 99):
         return "Thunderstorm"
     return ""
@@ -189,7 +191,9 @@ def _weather_condition_severity(cond: str) -> int:
     c = str(cond or "").strip().lower()
     if not c:
         return 0
-    if any(k in c for k in ("blizzard", "snow", "flurr", "sleet")):
+    if any(k in c for k in ("blizzard", "heavy snow")):
+        return 7
+    if any(k in c for k in ("snow", "flurr", "sleet")):
         return 6
     if any(k in c for k in ("thunderstorm", "heavy rain", "downpour", "freezing rain")):
         return 5
@@ -599,6 +603,9 @@ class ESPNClient:
             if fc.get("precip_in") is not None:
                 cur_pin = float(ev_item.get("precip_in") or 0.0)
                 ev_item["precip_in"] = round(max(cur_pin, float(fc["precip_in"])), 3)
+            if fc.get("snowfall_in") is not None:
+                cur_sin = float(ev_item.get("snowfall_in") or 0.0)
+                ev_item["snowfall_in"] = round(max(cur_sin, float(fc["snowfall_in"])), 2)
             if fc.get("precip_prob") is not None:
                 cur_pp = float(ev_item.get("precip_prob") or 0.0)
                 ev_item["precip_prob"] = round(max(cur_pp, float(fc["precip_prob"])), 1)
@@ -616,8 +623,9 @@ class ESPNClient:
     ) -> dict[str, Any] | None:
         """
         Fetch game-window (kickoff through Q4, ~3.5 hours) temperature (°F), sustained wind (mph),
-        peak wind gusts (mph), cumulative rainfall (inches), max precipitation probability,
-        and worst-case weather condition for an outdoor NFL stadium via Open-Meteo (zero API key).
+        peak wind gusts (mph), cumulative rainfall (inches), cumulative snowfall (inches),
+        max precipitation probability, and worst-case weather condition for an outdoor NFL
+        stadium via Open-Meteo (zero API key).
         Cached for 3 hours; returns None on dome stadiums, distant dates, or network failure.
         """
         stadium = NFL_STADIUMS.get(str(home_abbr or "").upper())
@@ -641,7 +649,7 @@ class ESPNClient:
             return None
 
         target_hour = ko_utc.replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:00")
-        cache_key = f"wx:nfl:v2:{home_abbr.upper()}:{target_hour}"
+        cache_key = f"wx:nfl:v3:{home_abbr.upper()}:{target_hour}"
         if not force_refresh:
             cached = self.db.get_cache(cache_key)
             if isinstance(cached, dict):
@@ -655,7 +663,7 @@ class ESPNClient:
                     "longitude": lon,
                     "hourly": (
                         "temperature_2m,wind_speed_10m,wind_gusts_10m,"
-                        "precipitation,precipitation_probability,weather_code"
+                        "precipitation,snowfall,precipitation_probability,weather_code"
                     ),
                     "temperature_unit": "fahrenheit",
                     "wind_speed_unit": "mph",
@@ -670,6 +678,9 @@ class ESPNClient:
             hourly = data.get("hourly") if isinstance(data, dict) else None
             if not isinstance(hourly, dict):
                 return None
+            hourly_units = data.get("hourly_units") if isinstance(data, dict) else {}
+            if not isinstance(hourly_units, dict):
+                hourly_units = {}
             times = hourly.get("time") or []
             if target_hour not in times:
                 return None
@@ -678,6 +689,7 @@ class ESPNClient:
             winds = hourly.get("wind_speed_10m") or []
             gusts = hourly.get("wind_gusts_10m") or []
             precips = hourly.get("precipitation") or []
+            snowfalls = hourly.get("snowfall") or []
             pprobs = hourly.get("precipitation_probability") or []
             codes = hourly.get("weather_code") or []
 
@@ -705,12 +717,21 @@ class ESPNClient:
                 for i in win_idxs
                 if i < len(pprobs) and pprobs[i] is not None
             ]
-            # Cumulative ~3.5-hour game rainfall: 100% of hours 0..2 + 50% of hour 3 (Q4 finish)
+            # Cumulative ~3.5-hour game precipitation & snowfall: 100% of hours 0..2 + 50% of hour 3
             precip_in = 0.0
             for offset, i in enumerate(win_idxs):
                 if i < len(precips) and precips[i] is not None:
                     w = 0.5 if offset == 3 else 1.0
                     precip_in += w * max(0.0, _safe_float(precips[i], 0.0))
+
+            # Open-Meteo returns `snowfall` in cm even when `precipitation_unit=inch`
+            snow_unit = str(hourly_units.get("snowfall") or "cm").strip().lower()
+            snow_div = 1.0 if snow_unit in ("inch", "inches", "in") else 2.54
+            snowfall_in = 0.0
+            for offset, i in enumerate(win_idxs):
+                if i < len(snowfalls) and snowfalls[i] is not None:
+                    w = 0.5 if offset == 3 else 1.0
+                    snowfall_in += w * max(0.0, _safe_float(snowfalls[i], 0.0)) / snow_div
 
             temp_f = (sum(win_temps) / len(win_temps)) if win_temps else None
             # Sustained wind: capture mid/late-game wind fronts without overreacting to a 1-hour spike
@@ -733,13 +754,18 @@ class ESPNClient:
                         best_sev = sev
                         best_cond = c_lbl
 
-            # Align condition label with cumulative game rainfall intensity (unless snow/storm)
-            if best_sev < 6:
-                if precip_in >= 0.30 and best_sev < 5:
+            # Align condition label with study cumulative thresholds:
+            # Heavy snow >= 0.50 in; Heavy rain >= 6 mm (~0.24 in); Moderate rain >= 0.10 in; Light rain >= 0.01 in
+            if snowfall_in >= 0.50:
+                best_cond = "Heavy Snow"
+            elif snowfall_in > 0.0 and best_sev < 6:
+                best_cond = "Light Snow"
+            elif best_sev < 6:
+                if precip_in >= 0.24 and best_sev < 5:
                     best_cond = "Heavy Rain"
                 elif precip_in >= 0.10 and best_sev < 4:
                     best_cond = "Rain"
-                elif precip_in >= 0.02 and best_sev < 3:
+                elif precip_in >= 0.01 and best_sev < 3:
                     best_cond = "Light Rain"
 
             out = {
@@ -747,6 +773,7 @@ class ESPNClient:
                 "wind_mph": round(max(0.0, float(wind_mph)), 1) if wind_mph is not None else None,
                 "wind_gust_mph": round(max(0.0, float(wind_gust_mph)), 1),
                 "precip_in": round(max(0.0, float(precip_in)), 3),
+                "snowfall_in": round(max(0.0, float(snowfall_in)), 2),
                 "precip_prob": round(max(0.0, min(100.0, float(precip_prob))), 1),
                 "weather_condition": best_cond,
             }
@@ -1481,8 +1508,6 @@ class ESPNClient:
                 wind_gust_mph = max(0.0, _safe_float(g_raw, 0.0))
             if w_raw is not None:
                 wind_mph = max(0.0, _safe_float(w_raw, 0.0))
-            elif g_raw is not None:
-                wind_mph = wind_gust_mph
             elif weather_condition:
                 m = re.search(r"(\d+(?:\.\d+)?)\s*mph", weather_condition, re.I)
                 if m:
@@ -1535,6 +1560,7 @@ class ESPNClient:
             "wind_gust_mph": wind_gust_mph,
             "weather_condition": weather_condition,
             "precip_in": 0.0,
+            "snowfall_in": 0.0,
             "precip_prob": precip_prob,
             "market": market_info,
         }

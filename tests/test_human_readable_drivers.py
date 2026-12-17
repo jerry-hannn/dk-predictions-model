@@ -582,16 +582,17 @@ def test_nfl_weather_game_window_enrichment_and_odds_api_fallback(monkeypatch) -
         "precip_prob": 0.0,
     }
     client.enrich_nfl_weather([ev_cloudy], force_refresh=True)
-    assert ev_cloudy["weather_condition"] == "Rain"
+    # 0.12 + 0.09 + 0.03 + 0.5*0.08 = 0.28 in (~7.1 mm >= 6 mm heavy-rain study threshold)
+    assert ev_cloudy["weather_condition"] == "Heavy Rain"
     assert ev_cloudy["wind_mph"] >= 14.5  # Q4 19 mph wind captured in game window
     assert ev_cloudy["wind_gust_mph"] == 36.5
-    assert ev_cloudy["precip_in"] >= 0.25  # 0.12 + 0.09 + 0.03 + 0.5*0.08 = 0.28 in
+    assert ev_cloudy["precip_in"] >= 0.25
     assert ev_cloudy["precip_prob"] == 95.0
 
-    # 2. Severe ESPN label ("Heavy Rain") is preserved when Open-Meteo reports a milder label
-    ev_heavy = dict(ev_cloudy, weather_condition="Heavy Rain")
+    # 2. Severe ESPN label ("Heavy Snow") is preserved when Open-Meteo reports a milder label
+    ev_heavy = dict(ev_cloudy, weather_condition="Heavy Snow")
     client.enrich_nfl_weather([ev_heavy], force_refresh=False)
-    assert ev_heavy["weather_condition"] == "Heavy Rain"
+    assert ev_heavy["weather_condition"] == "Heavy Snow"
 
     # 3. Odds API fallback NFL events also receive Open-Meteo weather enrichment
     hub = ModelHub()
@@ -610,7 +611,7 @@ def test_nfl_weather_game_window_enrichment_and_odds_api_fallback(monkeypatch) -
     )
     fb_events = hub._events_from_odds_api("NFL", force_refresh=True)
     assert len(fb_events) == 1
-    assert fb_events[0]["weather_condition"] == "Rain"
+    assert fb_events[0]["weather_condition"] == "Heavy Rain"
     assert fb_events[0]["wind_gust_mph"] == 36.5
     assert fb_events[0]["precip_in"] >= 0.25
 
