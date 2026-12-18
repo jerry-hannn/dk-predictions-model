@@ -867,6 +867,61 @@ body.has-parlay-bar .workspace {
   color: var(--warning) !important;
 }
 
+/* Human-Actionable Bet & Take-Profit Playbook */
+.action-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 0.34rem;
+  padding: 0.56rem 0.68rem;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--border-strong);
+  font-size: 0.76rem;
+  line-height: 1.38;
+}
+
+.action-plan.is-bet {
+  background: var(--positive-bg);
+  border-color: var(--positive-border);
+  border-inline-start-color: var(--positive);
+}
+
+.action-plan.is-pass {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+  border-inline-start-color: var(--text-muted);
+}
+
+.action-row {
+  display: grid;
+  grid-template-columns: 76px 1fr;
+  gap: 0.45rem;
+  align-items: baseline;
+}
+
+.action-tag {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.action-plan.is-bet .action-row:first-child .action-tag {
+  color: var(--positive);
+}
+
+.action-copy {
+  color: var(--text-primary);
+  min-inline-size: 0;
+}
+
+.action-plan.is-pass .action-copy {
+  color: var(--text-secondary);
+}
+
 /* Driver & Expandable Context */
 .driver-primary {
   margin: 0;

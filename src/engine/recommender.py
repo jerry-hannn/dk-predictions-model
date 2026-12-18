@@ -28,6 +28,7 @@ from src.data.nfl_loader import NFLLoader
 from src.data.odds_client import OddsClient, devig_american_pair
 from src.engine.dk_math import (
     ContractEvaluation,
+    build_dkex_action_plan,
     clamp_prob,
     evaluate_single_side,
     evaluate_two_way_contract,
@@ -39,6 +40,7 @@ from src.engine.dk_math import (
 from src.engine.parlay_math import (
     ParlayLeg,
     ParlayPricingStructure,
+    compute_correlated_same_game_scales,
     evaluate_predictions_parlay,
     evaluate_sportsbook_parlay,
     format_parlay_notes,
@@ -48,6 +50,7 @@ from src.engine.parlay_math import (
 from src.engine.sportsbook_math import (
     NFL_KEY_NUMBERS,
     american_to_decimal,
+    build_sportsbook_action_plan,
     compute_two_way_hold,
     decimal_to_american,
     evaluate_arbitrage_pair,
@@ -370,7 +373,11 @@ class ModelHub:
         self.nfl_loader = NFLLoader()
         self.nba_loader = NBALoader()
         self.espn = ESPNClient(db=self.db)
-        self.odds = OddsClient(api_keys=self.settings.the_odds_api_keys, db=self.db)
+        self.odds = OddsClient(
+            api_keys=self.settings.the_odds_api_keys,
+            db=self.db,
+            include_sharp_eu_books=self.settings.include_sharp_eu_books,
+        )
 
         self.nfl_model: NFLGameModel | None = None
         self.nba_model: NBAGameModel | None = None
@@ -459,13 +466,128 @@ class ModelHub:
         t = threading.Thread(target=_worker, name="dk-stale-log-sync", daemon=True)
         t.start()
 
+    def capture_closing_lines(
+        self,
+        sport: str = "all",
+        target_date: str | None = None,
+        *,
+        window_minutes: float = 20.0,
+    ) -> dict[str, Any]:
+        """
+        Automatically stamp normalized pre-start sharp closing probabilities onto matching
+        `predictions_snapshot` and `trades` rows whenever games are within `window_minutes`
+        of tip-off/kickoff or have recently transitioned to live/final.
+        Uses strictly pre-start `odds_history` snapshots first, falling back to current sharp
+        consensus only for still-PRE games inside the closing window.
+        """
+        sp = sport.lower()
+        leagues = ["NFL", "NBA"] if sp == "all" else [sp.upper()]
+        now_utc = datetime.now(timezone.utc)
+        total_preds = 0
+        total_trades = 0
+        events_captured = 0
+
+        for lg in leagues:
+            sb = self.espn.fetch_scoreboard(lg, target_date=target_date, force_refresh=False)
+            odds_events = self.odds.fetch_game_odds(lg, force_refresh=False) if self.odds.enabled else []
+
+            for ev in sb:
+                state_u = str(ev.get("state") or "").upper()
+                start_raw = str(ev.get("start_time") or "").strip()
+                start_ts: float | None = None
+                mins_to_start: float | None = None
+                if start_raw:
+                    try:
+                        dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        start_ts = dt.timestamp()
+                        mins_to_start = (dt.astimezone(timezone.utc) - now_utc).total_seconds() / 60.0
+                    except ValueError:
+                        pass
+
+                in_closing_window = (
+                    state_u in ("IN", "POST")
+                    or (mins_to_start is not None and mins_to_start <= window_minutes)
+                )
+                if not in_closing_window:
+                    continue
+
+                home_name = str(ev.get("home_name") or ev.get("home_abbr") or "")
+                away_name = str(ev.get("away_name") or ev.get("away_abbr") or "")
+
+                # 1. Strictly pre-start normalized close from odds_history
+                h2h_hist = self.db.get_latest_prestart_sharp_close(
+                    sport=lg,
+                    home_team=home_name,
+                    away_team=away_name,
+                    market_type="h2h",
+                    commence_cutoff_ts=start_ts,
+                )
+                sp_hist = self.db.get_latest_prestart_sharp_close(
+                    sport=lg,
+                    home_team=home_name,
+                    away_team=away_name,
+                    market_type="spreads",
+                    commence_cutoff_ts=start_ts,
+                )
+                tot_hist = self.db.get_latest_prestart_sharp_close(
+                    sport=lg,
+                    home_team=home_name,
+                    away_team=away_name,
+                    market_type="totals",
+                    commence_cutoff_ts=start_ts,
+                )
+
+                sharp_hp = h2h_hist["closing_prob_a"] if h2h_hist else None
+                sharp_cov = sp_hist["closing_prob_a"] if sp_hist else None
+                sharp_ov = tot_hist["closing_prob_a"] if tot_hist else None
+
+                # 2. If still PRE inside closing window and no history row exists yet, use live sharp consensus
+                if state_u == "PRE" and odds_events and (sharp_hp is None or sharp_cov is None or sharp_ov is None):
+                    cons = self.odds.extract_consensus(
+                        odds_events, home_name, away_name, start_time=start_raw
+                    )
+                    if cons:
+                        if sharp_hp is None:
+                            sharp_hp = cons.get("sharp_only_home_win_prob", cons.get("sharp_home_win_prob"))
+                        if sharp_cov is None:
+                            sharp_cov = cons.get("sharp_only_home_cover_prob", cons.get("home_cover_prob"))
+                        if sharp_ov is None:
+                            sharp_ov = cons.get("sharp_only_over_prob", cons.get("over_prob"))
+
+                if sharp_hp is None and sharp_cov is None and sharp_ov is None:
+                    continue
+
+                res = self.db.capture_closing_line_for_event(
+                    sport=lg,
+                    event_id=str(ev.get("event_id") or ""),
+                    event_name=str(ev.get("event_name") or ""),
+                    home_abbr=str(ev.get("home_abbr") or ""),
+                    away_abbr=str(ev.get("away_abbr") or ""),
+                    sharp_home_win_prob=sharp_hp,
+                    sharp_home_cover_prob=sharp_cov,
+                    sharp_over_prob=sharp_ov,
+                )
+                if res["predictions_updated"] > 0 or res["trades_updated"] > 0:
+                    events_captured += 1
+                    total_preds += res["predictions_updated"]
+                    total_trades += res["trades_updated"]
+
+        return {
+            "events_captured": events_captured,
+            "predictions_updated": total_preds,
+            "trades_updated": total_trades,
+        }
+
     def refresh_live_feeds(
         self, sport: str = "all", target_date: str | None = None
     ) -> dict[str, Any]:
         """
         Lightweight live refresh: updates live ESPN scoreboards, injuries, live box scores,
         DraftKings player props, and live Odds API lines. Also refreshes historical player
-        logs/schedules automatically when local CSVs are older than 18 hours.
+        logs/schedules automatically when local CSVs are older than 18 hours, and captures
+        normalized pre-start closing lines for CLV tracking.
         """
         sp = sport.lower()
         out: dict[str, Any] = {}
@@ -509,6 +631,12 @@ class ModelHub:
                 "sharp_odds_events": len(odds),
                 "historical_logs_refreshed": lg.lower() in stale_refreshed,
             }
+        try:
+            out["clv_captured"] = self.capture_closing_lines(
+                sport=sport, target_date=target_date
+            )
+        except Exception:
+            out["clv_captured"] = {"events_captured": 0, "predictions_updated": 0, "trades_updated": 0}
         out["odds_quota"] = self.odds.get_quota_status()
         return out
 
@@ -1244,12 +1372,32 @@ class ModelHub:
             reverse=True,
         )
         self._apply_same_game_caps(candidates, eff_bankroll)
+        for c in candidates:
+            c["action_plan"] = build_dkex_action_plan(c)
 
         actionable = [c for c in candidates if c["confidence_tier"] != "PASS"]
         if actionable:
             self.db.save_predictions(actionable)
 
         return candidates if include_passes else actionable
+
+    @staticmethod
+    def _estimate_effective_sigma(gpred: Any, mkt: dict[str, Any]) -> float:
+        """
+        Combine per-game empirical model error (gpred.prob_sigma), cross-book dispersion,
+        and Shin/Power de-vig spread into a unified 1-sigma probability uncertainty band.
+        """
+        model_se = float(getattr(gpred, "prob_sigma", 0.020) or 0.020)
+        book_disp = float(mkt.get("h2h_prob_dispersion") or 0.0)
+        devig_sp = float(
+            mkt.get("sharp_only_devig_spread")
+            or mkt.get("h2h_devig_spread")
+            or 0.0
+        )
+        return round(
+            min(0.12, max(0.010, math.sqrt(model_se**2 + (0.5 * book_disp) ** 2 + devig_sp**2))),
+            4,
+        )
 
     def _evaluate_contract_with_override(
         self,
@@ -1264,21 +1412,33 @@ class ModelHub:
         eff_min_prob: float,
         eff_min_edge: float,
         yes_anchor_prob: float | None,
+        no_anchor_prob: float | None = None,
         uncertainty: float,
         clarity: float,
         override: dict[str, Any] | None = None,
+        ev_first_mode: bool | None = None,
+        max_consensus_divergence: float | None = None,
+        max_neg_clv: float | None = None,
+        devig_uncertainty: float = 0.0,
+        model_error_sigma: float | None = None,
     ) -> ContractEvaluation:
+        use_ev_first = (
+            self.settings.ev_first_mode if ev_first_mode is None else bool(ev_first_mode)
+        )
         if override and override.get("contract_price") is not None:
             ov_px = float(override["contract_price"])
             ov_side_raw = str(override.get("side") or "").upper()
             if ov_side_raw in ("YES", "NO"):
                 side_lit: Any = "YES" if ov_side_raw == "YES" else "NO"
                 p_side = yes_true_prob if side_lit == "YES" else (1.0 - yes_true_prob)
-                anch_side = (
-                    (yes_anchor_prob if side_lit == "YES" else (1.0 - yes_anchor_prob))
-                    if yes_anchor_prob is not None
-                    else None
-                )
+                if side_lit == "YES":
+                    anch_side = yes_anchor_prob
+                else:
+                    anch_side = (
+                        no_anchor_prob
+                        if no_anchor_prob is not None
+                        else ((1.0 - yes_anchor_prob) if yes_anchor_prob is not None else None)
+                    )
                 return evaluate_single_side(
                     side=side_lit,
                     side_true_prob=p_side,
@@ -1292,6 +1452,11 @@ class ModelHub:
                     anchor_prob=anch_side,
                     uncertainty=uncertainty,
                     injury_clarity=clarity,
+                    ev_first_mode=use_ev_first,
+                    max_consensus_divergence=max_consensus_divergence,
+                    max_neg_clv=max_neg_clv,
+                    devig_uncertainty=devig_uncertainty,
+                    model_error_sigma=model_error_sigma,
                 )
         best, _, _ = evaluate_two_way_contract(
             yes_true_prob=yes_true_prob,
@@ -1304,8 +1469,14 @@ class ModelHub:
             min_win_prob=eff_min_prob,
             min_net_edge=eff_min_edge,
             yes_anchor_prob=yes_anchor_prob,
+            no_anchor_prob=no_anchor_prob,
             uncertainty=uncertainty,
             injury_clarity=clarity,
+            ev_first_mode=use_ev_first,
+            max_consensus_divergence=max_consensus_divergence,
+            max_neg_clv=max_neg_clv,
+            devig_uncertainty=devig_uncertainty,
+            model_error_sigma=model_error_sigma,
         )
         return best
 
@@ -1373,6 +1544,8 @@ class ModelHub:
             "score_display": score_disp,
             "remaining_minutes": _num_or(ev.get("remaining_minutes"), 48.0),
             "line_source": str(mkt.get("line_source", "ESPN/DK")),
+            "sharp_reference_tier": str(mkt.get("sharp_reference_tier", "UNKNOWN")),
+            "sharp_books_list": list(mkt.get("sharp_books_list") or []),
             "odds_age_seconds": mkt.get("odds_age_seconds"),
             "line_movement": " ".join(moves),
         }
@@ -1394,9 +1567,34 @@ class ModelHub:
         is_live, locked, kelly_m, clarity, safety_drivers = self._live_safety_context(
             ev, mkt, gpred.injury_clarity
         )
-        sharp_home_p = mkt.get("sharp_home_win_prob", mkt.get("home_win_prob"))
+        # Prefer genuine sharp-only consensus (SHARP_BOOK_KEYS) over DK/FD-contaminated average
+        has_true_sharp = mkt.get("sharp_reference_tier") == "SHARP"
+        sharp_home_p = (
+            mkt.get("sharp_only_home_win_prob")
+            if has_true_sharp and mkt.get("sharp_only_home_win_prob") is not None
+            else mkt.get("sharp_home_win_prob", mkt.get("home_win_prob"))
+        )
+        cons_yes_anchor = (
+            mkt.get("sharp_only_home_win_prob_conservative")
+            if has_true_sharp and mkt.get("sharp_only_home_win_prob_conservative") is not None
+            else mkt.get("home_win_prob_conservative", sharp_home_p)
+        )
+        cons_no_anchor = (
+            mkt.get("sharp_only_away_win_prob_conservative")
+            if has_true_sharp and mkt.get("sharp_only_away_win_prob_conservative") is not None
+            else mkt.get(
+                "away_win_prob_conservative",
+                (1.0 - sharp_home_p) if sharp_home_p is not None else None,
+            )
+        )
+        devig_spread = float(
+            mkt.get("sharp_only_devig_spread")
+            or mkt.get("h2h_devig_spread")
+            or 0.0
+        )
         dk_home_p = mkt.get("dk_home_win_prob")
         has_real_book = str(mkt.get("line_source", "")) != "Offline Fallback" and sharp_home_p is not None
+        eff_sigma = self._estimate_effective_sigma(gpred, mkt)
 
         if has_real_book:
             mkt_w = (0.68 if int(mkt.get("books_count", 0) or 0) >= 3 else 0.58) if is_live else 0.60
@@ -1411,6 +1609,11 @@ class ModelHub:
             is_live=is_live,
         )
 
+        max_div = (
+            self.settings.max_consensus_divergence
+            if (has_real_book and self.settings.max_consensus_divergence > 0.0)
+            else None
+        )
         best, _, _ = evaluate_two_way_contract(
             yes_true_prob=blended_home_p,
             yes_ask_price=ref_home_ask,
@@ -1421,9 +1624,15 @@ class ModelHub:
             max_bet_pct=self.settings.max_single_bet_pct,
             min_win_prob=eff_min_prob,
             min_net_edge=eff_min_edge,
-            yes_anchor_prob=sharp_home_p,
+            yes_anchor_prob=cons_yes_anchor,
+            no_anchor_prob=cons_no_anchor,
             uncertainty=0.13 if is_live else 0.10,
             injury_clarity=clarity,
+            ev_first_mode=self.settings.ev_first_mode,
+            max_consensus_divergence=max_div,
+            max_neg_clv=0.020 if (has_real_book and has_true_sharp) else None,
+            devig_uncertainty=devig_spread,
+            model_error_sigma=eff_sigma if has_real_book else None,
         )
         if locked or (is_live and dk_home_p is None and sharp_home_p is None):
             best = _force_pass_evaluation(best)
@@ -1431,6 +1640,18 @@ class ModelHub:
                 safety_drivers = safety_drivers + [
                     "Live sportsbooks have taken this moneyline off the board due to a blowout or suspension, so confirm the price on DraftKings."
                 ]
+        elif best.divergence_blocked:
+            safety_drivers = safety_drivers + [
+                f"Paused by consensus-divergence guard (model disagrees with sharp market by {abs(best.consensus_divergence or 0.0)*100:.1f}pp — audit late injury/lineup news before acting)."
+            ]
+        elif best.clv_guard_blocked:
+            safety_drivers = safety_drivers + [
+                "Paused by sharp-alignment CLV guard because the all-in contract price is worse than the sharp normalized reference."
+            ]
+        elif best.error_band_blocked:
+            safety_drivers = safety_drivers + [
+                f"Paused because the net edge ({best.net_edge*100:.1f}pp) sits inside the model's empirical error band (±{(best.prob_sigma or eff_sigma)*100:.1f}pp)."
+            ]
 
         label = f"{h} to Win (Outright)" if best.side == "YES" else f"{a} to Win (or {h} Win: NO)"
         ml_prefixes: list[str] = []
@@ -1489,6 +1710,13 @@ class ModelHub:
             "american_equivalent": best.american_equivalent,
             "confidence_score": best.confidence_score,
             "confidence_tier": best.confidence_tier,
+            "consensus_divergence": best.consensus_divergence,
+            "divergence_blocked": best.divergence_blocked,
+            "clv_guard_blocked": best.clv_guard_blocked,
+            "prob_sigma": best.prob_sigma,
+            "edge_z_score": best.edge_z_score,
+            "error_band_blocked": best.error_band_blocked,
+            "ev_first_mode": self.settings.ev_first_mode,
             "drivers": drivers[:4],
             "injury_notes": inj_notes,
         }
@@ -1554,6 +1782,12 @@ class ModelHub:
             is_live=is_live,
         )
 
+        eff_sigma = self._estimate_effective_sigma(gpred, mkt)
+        max_div = (
+            self.settings.max_consensus_divergence
+            if (has_real_book and self.settings.max_consensus_divergence > 0.0)
+            else None
+        )
         best = self._evaluate_contract_with_override(
             yes_true_prob=blended_cov,
             yes_ask=yes_ask,
@@ -1568,6 +1802,8 @@ class ModelHub:
             uncertainty=0.15 if is_live else 0.12,
             clarity=clarity,
             override=override,
+            max_consensus_divergence=max_div,
+            model_error_sigma=eff_sigma if has_real_book else None,
         )
         if locked or (is_live and mkt_cov is None and dk_cov is None and not is_custom):
             best = _force_pass_evaluation(best)
@@ -1575,6 +1811,14 @@ class ModelHub:
                 safety_drivers = safety_drivers + [
                     "Live sportsbooks have taken this spread off the board, so confirm the current price on DraftKings."
                 ]
+        elif best.divergence_blocked:
+            safety_drivers = safety_drivers + [
+                f"Paused by consensus-divergence guard (model disagrees with market by {abs(best.consensus_divergence or 0.0)*100:.1f}pp — audit late news before acting)."
+            ]
+        elif best.error_band_blocked:
+            safety_drivers = safety_drivers + [
+                f"Paused because the net edge ({best.net_edge*100:.1f}pp) sits inside the model's empirical error band (±{(best.prob_sigma or eff_sigma)*100:.1f}pp)."
+            ]
 
         home_fmt = f"{sp_line:+.1f}"
         away_fmt = f"{-sp_line:+.1f}"
@@ -1646,6 +1890,9 @@ class ModelHub:
             "american_equivalent": best.american_equivalent,
             "confidence_score": best.confidence_score,
             "confidence_tier": best.confidence_tier,
+            "prob_sigma": best.prob_sigma,
+            "edge_z_score": best.edge_z_score,
+            "error_band_blocked": best.error_band_blocked,
             "drivers": drivers[:4],
             "injury_notes": inj_notes,
         }
@@ -1722,6 +1969,12 @@ class ModelHub:
             is_live=is_live,
         )
 
+        eff_sigma = self._estimate_effective_sigma(gpred, mkt)
+        max_div = (
+            self.settings.max_consensus_divergence
+            if (has_real_book and self.settings.max_consensus_divergence > 0.0)
+            else None
+        )
         best = self._evaluate_contract_with_override(
             yes_true_prob=blended_over,
             yes_ask=yes_ask,
@@ -1736,6 +1989,8 @@ class ModelHub:
             uncertainty=0.15 if is_live else 0.12,
             clarity=clarity,
             override=override,
+            max_consensus_divergence=max_div,
+            model_error_sigma=eff_sigma if has_real_book else None,
         )
         if locked or (is_live and mkt_over is None and dk_over is None and not is_custom):
             best = _force_pass_evaluation(best)
@@ -1743,6 +1998,14 @@ class ModelHub:
                 safety_drivers = safety_drivers + [
                     "Live sportsbooks have taken this game total off the board, so confirm the current price on DraftKings."
                 ]
+        elif best.divergence_blocked:
+            safety_drivers = safety_drivers + [
+                f"Paused by consensus-divergence guard (model disagrees with market by {abs(best.consensus_divergence or 0.0)*100:.1f}pp — audit late news before acting)."
+            ]
+        elif best.error_band_blocked:
+            safety_drivers = safety_drivers + [
+                f"Paused because the net edge ({best.net_edge*100:.1f}pp) sits inside the model's empirical error band (±{(best.prob_sigma or eff_sigma)*100:.1f}pp)."
+            ]
 
         label = (
             f"Over {tot_line:.1f} Total Points"
@@ -1812,6 +2075,9 @@ class ModelHub:
             "american_equivalent": best.american_equivalent,
             "confidence_score": best.confidence_score,
             "confidence_tier": best.confidence_tier,
+            "prob_sigma": best.prob_sigma,
+            "edge_z_score": best.edge_z_score,
+            "error_band_blocked": best.error_band_blocked,
             "drivers": drivers[:4],
             "injury_notes": inj_notes,
         }
@@ -2073,25 +2339,98 @@ class ModelHub:
             bankroll * self.settings.max_same_game_pct,
             min(bankroll * 0.16, 3.00),
         )
-        used_by_event: dict[str, float] = {}
 
+        # Include already-open ledger positions so same-game risk cannot silently stack across sessions
+        open_trades: list[dict[str, Any]] = []
+        try:
+            open_trades = [t for t in self.db.list_trades() if str(t.get("status", "")).upper() == "OPEN"]
+        except Exception:
+            open_trades = []
+
+        by_event: dict[str, list[dict[str, Any]]] = {}
         for p in picks:
             if p["confidence_tier"] == "PASS" or p["recommended_contracts"] <= 0:
                 continue
-            ev_id = str(p["event_id"])
-            already = used_by_event.get(ev_id, 0.0)
-            remaining = max(0.0, max_game_dollars - already)
-            if p["recommended_outlay"] > remaining:
-                cost_per = float(p["all_in_cost"])
-                allowed_contracts = int(remaining // cost_per) if cost_per > 0 else 0
-                p["recommended_contracts"] = allowed_contracts
-                p["recommended_outlay"] = round(allowed_contracts * cost_per, 2)
-                if allowed_contracts == 0:
-                    p["confidence_tier"] = "PASS"
-                    p["drivers"] = [
-                        "Skipped to stay within the 6% same-game exposure limit so the strongest plays in this game take priority."
-                    ] + p["drivers"][:3]
-            used_by_event[ev_id] = already + float(p["recommended_outlay"])
+            by_event.setdefault(str(p["event_id"]), []).append(p)
+
+        for ev_id, ev_picks in by_event.items():
+            sample = ev_picks[0]
+            ev_name_low = str(sample.get("event_name") or "").strip().lower()
+            short_low = str(sample.get("short_name") or "").strip().lower()
+
+            open_legs: list[ParlayLeg] = []
+            open_outlays: list[float] = []
+            for tr in open_trades:
+                tr_eid = str(tr.get("event_id") or "").strip()
+                tr_ename = str(tr.get("event_name") or "").strip().lower()
+                matched = (
+                    (tr_eid and tr_eid == ev_id)
+                    or (ev_name_low and tr_ename == ev_name_low)
+                    or (short_low and (tr_ename == short_low or short_low in tr_ename))
+                )
+                if not matched:
+                    continue
+                open_legs.append(
+                    ParlayLeg(
+                        leg_id=f"open:{tr['id']}",
+                        sport=str(tr.get("sport") or sample.get("sport") or ""),
+                        event_id=ev_id,
+                        event_name=str(tr.get("event_name") or sample.get("event_name") or ""),
+                        short_name=str(sample.get("short_name") or ""),
+                        market_type=str(tr.get("market_type") or ""),
+                        selection_label=str(tr.get("selection_label") or ""),
+                        side=str(tr.get("side") or "YES"),
+                        model_prob=float(tr.get("model_prob") or 0.50),
+                    )
+                )
+                open_outlays.append(max(0.0, float(tr.get("total_cost") or 0.0)))
+
+            cand_legs = [
+                ParlayLeg(
+                    leg_id=str(p.get("pick_id") or f"cand:{idx}"),
+                    sport=str(p.get("sport") or ""),
+                    event_id=ev_id,
+                    event_name=str(p.get("event_name") or ""),
+                    short_name=str(p.get("short_name") or ""),
+                    market_type=str(p.get("market_type") or ""),
+                    selection_label=str(p.get("selection_label") or ""),
+                    side=str(p.get("recommended_side") or "YES"),
+                    model_prob=float(p.get("model_prob") or 0.50),
+                    player_name=p.get("player_name"),
+                    line_value=p.get("line_value"),
+                )
+                for idx, p in enumerate(ev_picks)
+            ]
+            raw_outlays = [float(p["recommended_outlay"]) for p in ev_picks]
+
+            scale, diag = compute_correlated_same_game_scales(
+                cand_legs,
+                raw_outlays,
+                max_game_dollars,
+                existing_open_legs=open_legs,
+                existing_open_outlays=open_outlays,
+            )
+
+            if scale < 0.999:
+                for p in ev_picks:
+                    cost_per = float(p["all_in_cost"])
+                    scaled_dollars = float(p["recommended_outlay"]) * scale
+                    allowed_contracts = int(math.floor(scaled_dollars / cost_per)) if cost_per > 0 else 0
+                    p["recommended_contracts"] = allowed_contracts
+                    p["recommended_outlay"] = round(allowed_contracts * cost_per, 2)
+                    p["same_game_corr_scale"] = diag["scale_factor"]
+                    if allowed_contracts == 0:
+                        p["confidence_tier"] = "PASS"
+                        note = (
+                            f"Skipped to stay within the correlation-adjusted same-game risk limit "
+                            f"(open ledger exposure ${diag['open_ledger_outlay']:.2f}, max ρ={diag['max_pair_correlation']:.2f})."
+                            if diag["open_ledger_outlay"] > 0
+                            else f"Skipped to stay within the correlation-adjusted same-game risk limit (max ρ={diag['max_pair_correlation']:.2f})."
+                        )
+                        p["drivers"] = [note] + p["drivers"][:3]
+            else:
+                for p in ev_picks:
+                    p["same_game_corr_scale"] = 1.0
 
     @staticmethod
     def _format_injury_summary(
@@ -2123,6 +2462,7 @@ class ModelHub:
         min_win_prob: float | None = None,
         min_net_edge: float | None = None,
         is_live: bool = False,
+        ev_first_mode: bool | None = None,
     ) -> dict[str, Any]:
         side_u = "YES" if side.upper() == "YES" else "NO"
         p_side = yes_true_prob if side_u == "YES" else (1.0 - yes_true_prob)
@@ -2137,8 +2477,13 @@ class ModelHub:
             min_win_prob=min_win_prob if min_win_prob is not None else self.settings.min_win_prob,
             min_net_edge=min_net_edge if min_net_edge is not None else self.settings.min_net_edge,
             uncertainty=0.15 if is_live else 0.12,
+            ev_first_mode=(
+                self.settings.ev_first_mode if ev_first_mode is None else bool(ev_first_mode)
+            ),
         )
-        return res.to_dict()
+        out = res.to_dict()
+        out["action_plan"] = build_dkex_action_plan(out)
+        return out
 
     def apply_line_override(
         self,
@@ -2823,6 +3168,17 @@ class ModelHub:
                         dk_h_ml = prob_to_american_odds(clamp_prob(float(sharp_hp) * 1.022, 0.05))
                         dk_a_ml = prob_to_american_odds(clamp_prob((1.0 - float(sharp_hp)) * 1.022, 0.05))
 
+                    ml_devig_spread = float(
+                        mkt.get("sharp_only_devig_spread")
+                        or mkt.get("h2h_devig_spread")
+                        or 0.0
+                    )
+                    eff_sigma = self._estimate_effective_sigma(gpred, mkt)
+                    sb_max_div = (
+                        self.settings.max_consensus_divergence
+                        if (has_real_ml and self.settings.max_consensus_divergence > 0.0)
+                        else None
+                    )
                     ml_evals: list[dict[str, Any]] = []
                     for bk, h_od, a_od in (
                         ("DRAFTKINGS", dk_h_ml, dk_a_ml),
@@ -2849,6 +3205,9 @@ class ModelHub:
                                 anchor_prob=sh_side,
                                 uncertainty=0.13 if is_live else 0.10,
                                 injury_clarity=clarity,
+                                max_consensus_divergence=sb_max_div,
+                                devig_uncertainty=ml_devig_spread,
+                                model_error_sigma=eff_sigma if has_real_ml else None,
                             )
                             ml_evals.append({"eval": ev_res, "label": lbl, "sharp_side": sh_side})
 
@@ -3630,6 +3989,9 @@ class ModelHub:
                     p["recommended_stake"] = round(rem, 2)
                     p["ev_dollars"] = round(rem * float(p["ev_pct"]), 2)
             used_game[eid] = used_game.get(eid, 0.0) + float(p["recommended_stake"])
+
+        for p in picks_all:
+            p["action_plan"] = build_sportsbook_action_plan(p)
 
         arbitrage_list.sort(
             key=lambda x: (x["is_guaranteed_after_rounding"], x["min_roi_pct"], x["exact_roi_pct"]),

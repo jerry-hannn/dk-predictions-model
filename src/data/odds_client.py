@@ -150,6 +150,23 @@ BOOK_SHARPNESS_WEIGHTS: dict[str, float] = {
     "espnbet": 1.0,
 }
 
+# Explicit allowlist of genuine sharp market-makers and low-margin exchanges.
+# Soft US retail books (BetMGM, Caesars, Bovada, BetRivers, ESPN Bet) are excluded from
+# true sharp-only consensus whenever at least one book in this set is present.
+SHARP_BOOK_KEYS: frozenset[str] = frozenset(
+    {
+        "pinnacle",
+        "circa",
+        "bookmaker",
+        "lowvig",
+        "betfair_ex_eu",
+        "matchbook",
+        "betonlineag",
+    }
+)
+
+LOPSIDED_MARKET_THRESHOLD: float = 0.65
+
 PROP_MARKET_MAP_NBA = {
     "player_points": "points",
     "player_rebounds": "rebounds",
@@ -226,6 +243,63 @@ def devig_shin(raw_prob_a: float, raw_prob_b: float) -> tuple[float, float]:
     return clamp_prob(pa), clamp_prob(pb)
 
 
+def devig_pair_diagnostics(
+    raw_prob_a: float,
+    raw_prob_b: float,
+    *,
+    lopsided_threshold: float = LOPSIDED_MARKET_THRESHOLD,
+) -> dict[str, float | bool]:
+    """
+    Compare Proportional, Power, and Shin de-vigging for a two-way market.
+    On lopsided markets (max implied prob > lopsided_threshold), Shin and Power diverge;
+    the conservative estimate for each side takes min(shin, power) so de-vig model error
+    never inflates apparent edge.
+    """
+    qa = clamp_prob(raw_prob_a, 1e-6)
+    qb = clamp_prob(raw_prob_b, 1e-6)
+    shin_a, shin_b = devig_shin(qa, qb)
+    power_a, power_b = devig_power(qa, qb)
+    mult_a, mult_b = devig_multiplicative(qa, qb)
+    spread = abs(shin_a - power_a)
+    is_lopsided = max(qa, qb) > lopsided_threshold
+    cons_a = min(shin_a, power_a) if is_lopsided else shin_a
+    cons_b = min(shin_b, power_b) if is_lopsided else shin_b
+    return {
+        "shin_a": shin_a,
+        "shin_b": shin_b,
+        "power_a": power_a,
+        "power_b": power_b,
+        "multiplicative_a": mult_a,
+        "multiplicative_b": mult_b,
+        "conservative_a": cons_a,
+        "conservative_b": cons_b,
+        "method_spread": spread,
+        "overround": max(0.0, (qa + qb) - 1.0),
+        "is_lopsided": is_lopsided,
+    }
+
+
+def devig_american_pair_conservative(
+    odds_a: float,
+    odds_b: float,
+    *,
+    lopsided_threshold: float = LOPSIDED_MARKET_THRESHOLD,
+) -> tuple[float, float, float]:
+    """
+    Return (conservative_prob_a, conservative_prob_b, method_spread) for an American odds pair.
+    On lopsided markets (> 65% favorite), each side takes min(Shin, Power) to guard against
+    favorite-longshot de-vig divergence.
+    """
+    qa = american_to_implied_prob(odds_a)
+    qb = american_to_implied_prob(odds_b)
+    diag = devig_pair_diagnostics(qa, qb, lopsided_threshold=lopsided_threshold)
+    return (
+        float(diag["conservative_a"]),
+        float(diag["conservative_b"]),
+        float(diag["method_spread"]),
+    )
+
+
 def devig_american_pair(
     odds_a: float, odds_b: float, method: str = "shin"
 ) -> tuple[float, float]:
@@ -236,6 +310,9 @@ def devig_american_pair(
         return devig_power(qa, qb)
     if method == "multiplicative":
         return devig_multiplicative(qa, qb)
+    if method == "conservative":
+        ca, cb, _ = devig_american_pair_conservative(odds_a, odds_b)
+        return ca, cb
     return devig_shin(qa, qb)
 
 
@@ -381,12 +458,19 @@ class OddsClient:
         db: Database | None = None,
         *,
         api_keys: str | Sequence[str] | None = None,
+        include_sharp_eu_books: bool | None = None,
     ) -> None:
+        settings = get_settings()
         if api_key is None and api_keys is None:
-            self.api_keys: tuple[str, ...] = get_settings().the_odds_api_keys
+            self.api_keys: tuple[str, ...] = settings.the_odds_api_keys
         else:
             self.api_keys = parse_odds_api_keys(api_key, api_keys)
         self.api_key: str = self.api_keys[0] if self.api_keys else ""
+        self.include_sharp_eu_books: bool = (
+            settings.include_sharp_eu_books
+            if include_sharp_eu_books is None
+            else bool(include_sharp_eu_books)
+        )
         self.db = db or Database()
         self._prop_diag_lock = threading.Lock()
         self._event_prop_diag: dict[str, dict[str, Any]] = {}
@@ -832,11 +916,13 @@ class OddsClient:
         sport: str,
         force_refresh: bool = False,
         live_mode: bool = False,
+        include_sharp_eu: bool | None = None,
     ) -> list[dict[str, Any]]:
         """
         Fetch multi-book h2h, spreads, and totals if one or more Odds API keys are configured.
-        Uses `regions=us` (3 credits vs 6 for `us,eu`) and dynamic TTL (90s in-play vs 600s pre-game)
-        to preserve API credits while automatically failing over across configured keys.
+        Uses `regions=us` by default (3 credits) or `regions=us,eu` when `include_sharp_eu_books`
+        is enabled (includes Pinnacle, Betfair Exchange, Matchbook) with dynamic TTL (90s in-play
+        vs 600s pre-game) and automatic odds-history archiving for CLV tracking.
         """
         if not self.enabled:
             return []
@@ -859,10 +945,14 @@ class OddsClient:
             stale, _ = self.db.get_cache_with_age(cache_key, allow_stale=True)
             return stale or []
 
+        use_eu = (
+            self.include_sharp_eu_books
+            if include_sharp_eu is None
+            else bool(include_sharp_eu)
+        )
         url = f"{self.BASE_URL}/sports/{sport_key}/odds"
-        # `us` includes DraftKings, FanDuel, BetMGM, Caesars, BetRivers, LowVig, BetOnline, Bovada (3 credits)
         base_params = {
-            "regions": "us",
+            "regions": "us,eu" if use_eu else "us",
             "markets": "h2h,spreads,totals",
             "oddsFormat": "american",
         }
@@ -876,6 +966,11 @@ class OddsClient:
         if isinstance(payload, list):
             ttl = 90 if live_mode else 600
             self.db.set_cache(cache_key, payload, ttl_seconds=ttl)
+            if hasattr(self.db, "record_odds_snapshot"):
+                try:
+                    self.db.record_odds_snapshot(sport_u, payload)
+                except Exception:
+                    pass
             return payload
 
         stale, _ = self.db.get_cache_with_age(cache_key, allow_stale=True)
@@ -940,10 +1035,15 @@ class OddsClient:
 
         prop_map = PROP_MARKET_MAP_NBA if sport_u == "NBA" else PROP_MARKET_MAP_NFL
         url = f"{self.BASE_URL}/sports/{sport_key}/events/{odds_event_id}/odds"
+        prop_books = (
+            "pinnacle,betonlineag,draftkings,fanduel,betmgm"
+            if self.include_sharp_eu_books
+            else "draftkings,fanduel,betmgm,betonlineag"
+        )
         base_params = {
-            "regions": "us",
+            "regions": "us,eu" if self.include_sharp_eu_books else "us",
             "markets": ",".join(prop_map.keys()),
-            "bookmakers": "draftkings,fanduel,betmgm",
+            "bookmakers": prop_books,
             "oddsFormat": "american",
         }
 
@@ -1195,7 +1295,8 @@ class OddsClient:
     ) -> dict[str, Any] | None:
         """
         Compute sharpness-weighted de-vigged h2h, spread, and total consensus AND extract
-        exact DraftKings & FanDuel lines/prices, sharp-only consensus, book dispersion, and freshness.
+        exact DraftKings & FanDuel lines/prices, true sharp-only consensus (SHARP_BOOK_KEYS),
+        conservative Shin/Power bounds on lopsided markets, book dispersion, and freshness.
         """
         matched = cls.find_matching_event(
             odds_events, home_team, away_team, start_time=start_time
@@ -1204,25 +1305,41 @@ class OddsClient:
             return None
 
         h2h_num, h2h_den = 0.0, 0.0
-        sharp_h2h_num, sharp_h2h_den = 0.0, 0.0
+        h2h_cons_h_num, h2h_cons_a_num, h2h_spread_num = 0.0, 0.0, 0.0
+        h2h_probs_list: list[float] = []
+
+        # Strict true-sharp pool (SHARP_BOOK_KEYS) vs fallback non-DK/FD pool
+        true_sharp_h2h_num, true_sharp_h2h_den = 0.0, 0.0
+        true_sharp_h2h_cons_h_num, true_sharp_h2h_cons_a_num = 0.0, 0.0
+        true_sharp_h2h_spread_num = 0.0
+        non_dkfd_h2h_num, non_dkfd_h2h_den = 0.0, 0.0
+        non_dkfd_h2h_cons_h_num, non_dkfd_h2h_cons_a_num = 0.0, 0.0
+
         spread_lines: list[tuple[str, float, float, float]] = []  # (bkey, weight, home_line, home_prob)
-        sharp_spread_lines: list[tuple[str, float, float, float]] = []
+        true_sharp_spread_lines: list[tuple[str, float, float, float]] = []
+        non_dkfd_spread_lines: list[tuple[str, float, float, float]] = []
+
         total_lines: list[tuple[str, float, float, float]] = []   # (bkey, weight, total_pts, over_prob)
-        sharp_total_lines: list[tuple[str, float, float, float]] = []
+        true_sharp_total_lines: list[tuple[str, float, float, float]] = []
+        non_dkfd_total_lines: list[tuple[str, float, float, float]] = []
 
         dk_data: dict[str, Any] = {}
         fd_data: dict[str, Any] = {}
         freshest_age: float | None = None
         books_seen = 0
-        sharp_books_seen = 0
+        non_dkfd_books_seen = 0
+        true_sharp_books_seen: list[str] = []
 
         for book in (matched.get("bookmakers") or []):
             bkey = str(book.get("key", "")).lower()
             w = BOOK_SHARPNESS_WEIGHTS.get(bkey, 1.0)
             books_seen += 1
             is_non_dk_fd = bkey not in ("draftkings", "fanduel")
+            is_true_sharp = bkey in SHARP_BOOK_KEYS
             if is_non_dk_fd:
-                sharp_books_seen += 1
+                non_dkfd_books_seen += 1
+            if is_true_sharp and bkey not in true_sharp_books_seen:
+                true_sharp_books_seen.append(bkey)
 
             b_age = _iso_age_seconds(book.get("last_update"))
             if b_age is not None:
@@ -1247,12 +1364,33 @@ class OddsClient:
                     a_px_opt = _safe_american(away_out.get("price")) if away_out else None
                     if h_px_opt is not None and a_px_opt is not None:
                         h_px, a_px = h_px_opt, a_px_opt
-                        ph, _ = devig_american_pair(h_px, a_px)
+                        qa = american_to_implied_prob(h_px)
+                        qb = american_to_implied_prob(a_px)
+                        diag = devig_pair_diagnostics(qa, qb)
+                        ph = float(diag["shin_a"])
+                        cons_h = float(diag["conservative_a"])
+                        cons_a = float(diag["conservative_b"])
+                        m_spread = float(diag["method_spread"])
+
                         h2h_num += w * ph
                         h2h_den += w
+                        h2h_cons_h_num += w * cons_h
+                        h2h_cons_a_num += w * cons_a
+                        h2h_spread_num += w * m_spread
+                        h2h_probs_list.append(ph)
+
+                        if is_true_sharp:
+                            true_sharp_h2h_num += w * ph
+                            true_sharp_h2h_den += w
+                            true_sharp_h2h_cons_h_num += w * cons_h
+                            true_sharp_h2h_cons_a_num += w * cons_a
+                            true_sharp_h2h_spread_num += w * m_spread
                         if is_non_dk_fd:
-                            sharp_h2h_num += w * ph
-                            sharp_h2h_den += w
+                            non_dkfd_h2h_num += w * ph
+                            non_dkfd_h2h_den += w
+                            non_dkfd_h2h_cons_h_num += w * cons_h
+                            non_dkfd_h2h_cons_a_num += w * cons_a
+
                         if bkey == "draftkings":
                             dk_data["dk_home_ml"] = int(round(h_px))
                             dk_data["dk_away_ml"] = int(round(a_px))
@@ -1277,8 +1415,10 @@ class OddsClient:
                         h_pt, h_px, a_px = h_pt_opt, h_px_opt, a_px_opt
                         ph, _ = devig_american_pair(h_px, a_px)
                         spread_lines.append((bkey, w, h_pt, ph))
+                        if is_true_sharp:
+                            true_sharp_spread_lines.append((bkey, w, h_pt, ph))
                         if is_non_dk_fd:
-                            sharp_spread_lines.append((bkey, w, h_pt, ph))
+                            non_dkfd_spread_lines.append((bkey, w, h_pt, ph))
                         if bkey == "draftkings":
                             dk_data["dk_home_spread"] = h_pt
                             dk_data["dk_home_spread_odds"] = int(round(h_px))
@@ -1308,8 +1448,10 @@ class OddsClient:
                         t_pt, o_px, u_px = t_pt_opt, o_px_opt, u_px_opt
                         po, _ = devig_american_pair(o_px, u_px)
                         total_lines.append((bkey, w, t_pt, po))
+                        if is_true_sharp:
+                            true_sharp_total_lines.append((bkey, w, t_pt, po))
                         if is_non_dk_fd:
-                            sharp_total_lines.append((bkey, w, t_pt, po))
+                            non_dkfd_total_lines.append((bkey, w, t_pt, po))
                         if bkey == "draftkings":
                             dk_data["dk_total_line"] = t_pt
                             dk_data["dk_over_odds"] = int(round(o_px))
@@ -1323,19 +1465,47 @@ class OddsClient:
                             fd_data["fd_over_prob"] = round(po, 4)
                             fd_data["fd_age_seconds"] = m_age if m_age is not None else b_age
 
+        true_sharp_books_sorted = sorted(true_sharp_books_seen)
+        has_true_sharp = len(true_sharp_books_sorted) > 0
+        sharp_ref_tier = (
+            "SHARP"
+            if has_true_sharp
+            else ("RETAIL_EX_DKFD" if non_dkfd_books_seen > 0 else "DK_FD_ONLY")
+        )
+        effective_sharp_count = len(true_sharp_books_sorted) if has_true_sharp else non_dkfd_books_seen
+
         if dk_data and fd_data:
-            src_label = f"DK + FD + {books_seen}-Book Sharp"
+            src_label = (
+                f"DK + FD + {len(true_sharp_books_sorted)} Sharp"
+                if has_true_sharp
+                else f"DK + FD + {books_seen}-Book Consensus"
+            )
         elif dk_data:
-            src_label = f"DraftKings + {books_seen}-Book Sharp"
+            src_label = (
+                f"DraftKings + {len(true_sharp_books_sorted)} Sharp"
+                if has_true_sharp
+                else f"DraftKings + {books_seen}-Book Consensus"
+            )
         elif fd_data:
-            src_label = f"FanDuel + {books_seen}-Book Sharp"
+            src_label = (
+                f"FanDuel + {len(true_sharp_books_sorted)} Sharp"
+                if has_true_sharp
+                else f"FanDuel + {books_seen}-Book Consensus"
+            )
         else:
-            src_label = f"{books_seen}-Book Sharp Consensus"
+            src_label = (
+                f"{len(true_sharp_books_sorted)}-Book Sharp Consensus"
+                if has_true_sharp
+                else f"{books_seen}-Book Consensus"
+            )
 
         result: dict[str, Any] = {
             "odds_event_id": str(matched.get("id", "")),
             "books_count": books_seen,
-            "sharp_books_count": sharp_books_seen,
+            "sharp_books_count": effective_sharp_count,
+            "true_sharp_books_count": len(true_sharp_books_sorted),
+            "sharp_books_list": true_sharp_books_sorted,
+            "sharp_reference_tier": sharp_ref_tier,
             "has_draftkings": bool(dk_data),
             "has_fanduel": bool(fd_data),
             "odds_age_seconds": dk_data.get("dk_age_seconds", fd_data.get("fd_age_seconds", freshest_age)),
@@ -1352,8 +1522,37 @@ class OddsClient:
             sharp_ml_p = round(h2h_num / h2h_den, 4)
             result["home_win_prob"] = sharp_ml_p
             result["sharp_home_win_prob"] = sharp_ml_p
-        if sharp_h2h_den > 0:
-            result["sharp_only_home_win_prob"] = round(sharp_h2h_num / sharp_h2h_den, 4)
+            result["home_win_prob_conservative"] = round(h2h_cons_h_num / h2h_den, 4)
+            result["away_win_prob_conservative"] = round(h2h_cons_a_num / h2h_den, 4)
+            result["h2h_devig_spread"] = round(h2h_spread_num / h2h_den, 5)
+            if len(h2h_probs_list) >= 2:
+                mean_p = sum(h2h_probs_list) / len(h2h_probs_list)
+                var_p = sum((p - mean_p) ** 2 for p in h2h_probs_list) / len(h2h_probs_list)
+                result["h2h_prob_dispersion"] = round(math.sqrt(var_p), 5)
+            else:
+                result["h2h_prob_dispersion"] = 0.0
+
+        # Prefer strict SHARP_BOOK_KEYS consensus for sharp_only_home_win_prob;
+        # fall back to non-DK/FD books only if zero true sharp books are present.
+        if true_sharp_h2h_den > 0:
+            result["sharp_only_home_win_prob"] = round(true_sharp_h2h_num / true_sharp_h2h_den, 4)
+            result["sharp_only_home_win_prob_conservative"] = round(
+                true_sharp_h2h_cons_h_num / true_sharp_h2h_den, 4
+            )
+            result["sharp_only_away_win_prob_conservative"] = round(
+                true_sharp_h2h_cons_a_num / true_sharp_h2h_den, 4
+            )
+            result["sharp_only_devig_spread"] = round(
+                true_sharp_h2h_spread_num / true_sharp_h2h_den, 5
+            )
+        elif non_dkfd_h2h_den > 0:
+            result["sharp_only_home_win_prob"] = round(non_dkfd_h2h_num / non_dkfd_h2h_den, 4)
+            result["sharp_only_home_win_prob_conservative"] = round(
+                non_dkfd_h2h_cons_h_num / non_dkfd_h2h_den, 4
+            )
+            result["sharp_only_away_win_prob_conservative"] = round(
+                non_dkfd_h2h_cons_a_num / non_dkfd_h2h_den, 4
+            )
 
         if spread_lines:
             modal_line = max(
@@ -1364,14 +1563,15 @@ class OddsClient:
             all_pts = [ln for _, _, ln, _ in spread_lines]
             result["spread_dispersion"] = round(max(all_pts) - min(all_pts), 2)
 
-            if sharp_spread_lines:
+            sharp_sp_pool = true_sharp_spread_lines if true_sharp_spread_lines else non_dkfd_spread_lines
+            if sharp_sp_pool:
                 sharp_modal_sp = max(
-                    {ln for _, _, ln, _ in sharp_spread_lines},
-                    key=lambda x: sum(w for _, w, ln, _ in sharp_spread_lines if abs(ln - x) < 0.01),
+                    {ln for _, _, ln, _ in sharp_sp_pool},
+                    key=lambda x: sum(w for _, w, ln, _ in sharp_sp_pool if abs(ln - x) < 0.01),
                 )
                 result["sharp_only_home_spread"] = sharp_modal_sp
                 same_sharp_sp = [
-                    (w, p) for _, w, ln, p in sharp_spread_lines if abs(ln - sharp_modal_sp) < 0.01
+                    (w, p) for _, w, ln, p in sharp_sp_pool if abs(ln - sharp_modal_sp) < 0.01
                 ]
                 if same_sharp_sp:
                     result["sharp_only_home_cover_prob"] = round(
@@ -1398,14 +1598,15 @@ class OddsClient:
             all_tots = [ln for _, _, ln, _ in total_lines]
             result["total_dispersion"] = round(max(all_tots) - min(all_tots), 2)
 
-            if sharp_total_lines:
+            sharp_tot_pool = true_sharp_total_lines if true_sharp_total_lines else non_dkfd_total_lines
+            if sharp_tot_pool:
                 sharp_modal_tot = max(
-                    {ln for _, _, ln, _ in sharp_total_lines},
-                    key=lambda x: sum(w for _, w, ln, _ in sharp_total_lines if abs(ln - x) < 0.01),
+                    {ln for _, _, ln, _ in sharp_tot_pool},
+                    key=lambda x: sum(w for _, w, ln, _ in sharp_tot_pool if abs(ln - x) < 0.01),
                 )
                 result["sharp_only_total_line"] = sharp_modal_tot
                 same_sharp_tot = [
-                    (w, p) for _, w, ln, p in sharp_total_lines if abs(ln - sharp_modal_tot) < 0.01
+                    (w, p) for _, w, ln, p in sharp_tot_pool if abs(ln - sharp_modal_tot) < 0.01
                 ]
                 if same_sharp_tot:
                     result["sharp_only_over_prob"] = round(

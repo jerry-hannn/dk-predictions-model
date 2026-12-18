@@ -547,6 +547,96 @@ def build_correlation_matrix(
     return mat, pairs
 
 
+def compute_correlated_same_game_scales(
+    candidate_legs: list[ParlayLeg],
+    raw_outlays: list[float],
+    max_game_dollars: float,
+    *,
+    existing_open_legs: list[ParlayLeg] | None = None,
+    existing_open_outlays: list[float] | None = None,
+    gross_cap_multiplier: float = 1.5,
+) -> tuple[float, dict[str, Any]]:
+    """
+    Compute a portfolio scale factor in [0.0, 1.0] for candidate positions on the same event,
+    respecting both pairwise outcome correlation and already-open ledger positions.
+
+    Uses the conservative non-negative correlation matrix R+ = max(0, rho) (with unit diagonal)
+    so highly correlated bets (e.g. Moneyline + Same-Team Spread, rho=+0.78) aggregate nearly
+    linearly, while near-orthogonal bets (e.g. Moneyline + Total, rho=+0.05) aggregate in
+    quadrature (sqrt(w^T R+ w)), subject also to a hard gross cash cap (1.5x max_game_dollars).
+    """
+    n_new = len(candidate_legs)
+    if n_new == 0 or max_game_dollars <= 0.0:
+        return 0.0, {
+            "effective_risk_before": 0.0,
+            "effective_risk_after": 0.0,
+            "open_ledger_outlay": 0.0,
+            "max_pair_correlation": 0.0,
+            "scale_factor": 0.0,
+        }
+
+    open_legs = list(existing_open_legs or [])
+    open_w = np.array([max(0.0, float(x)) for x in (existing_open_outlays or [])], dtype=float)
+    if len(open_w) != len(open_legs):
+        open_w = np.zeros(len(open_legs), dtype=float)
+    new_w = np.array([max(0.0, float(x)) for x in raw_outlays], dtype=float)
+    if float(np.sum(new_w)) <= 1e-9:
+        return 1.0, {
+            "effective_risk_before": 0.0,
+            "effective_risk_after": 0.0,
+            "open_ledger_outlay": round(float(np.sum(open_w)), 2),
+            "max_pair_correlation": 0.0,
+            "scale_factor": 1.0,
+        }
+
+    all_legs = open_legs + list(candidate_legs)
+    corr_mat, corr_pairs = build_correlation_matrix(all_legs)
+    # Conservative positive-part correlation prevents negative correlation from masking leverage
+    r_pos = np.maximum(0.0, corr_mat)
+    np.fill_diagonal(r_pos, 1.0)
+
+    n_open = len(open_legs)
+    u = np.concatenate([open_w, np.zeros(n_new, dtype=float)])
+    v = np.concatenate([np.zeros(n_open, dtype=float), new_w])
+
+    a_coef = float(v @ r_pos @ v)
+    b_coef = float(2.0 * (u @ r_pos @ v))
+    c_open = float(u @ r_pos @ u)
+    eff_before = math.sqrt(max(0.0, a_coef + b_coef + c_open))
+    budget_sq = float(max_game_dollars) ** 2
+
+    if c_open >= budget_sq:
+        alpha_corr = 0.0
+    elif a_coef + b_coef + c_open <= budget_sq:
+        alpha_corr = 1.0
+    elif a_coef <= 1e-12:
+        alpha_corr = 0.0
+    else:
+        # Solve a * alpha^2 + b * alpha + (c_open - budget^2) = 0 for alpha > 0
+        disc = max(0.0, b_coef * b_coef - 4.0 * a_coef * (c_open - budget_sq))
+        alpha_corr = max(0.0, min(1.0, (-b_coef + math.sqrt(disc)) / (2.0 * a_coef)))
+
+    # Hard gross outlay cap across open + new bets on the same game
+    gross_limit = float(max_game_dollars) * max(1.0, float(gross_cap_multiplier))
+    open_sum = float(np.sum(open_w))
+    new_sum = float(np.sum(new_w))
+    rem_gross = max(0.0, gross_limit - open_sum)
+    alpha_gross = min(1.0, rem_gross / new_sum) if new_sum > 1e-9 else 1.0
+
+    alpha = max(0.0, min(1.0, alpha_corr, alpha_gross))
+    w_after = u + alpha * v
+    eff_after = math.sqrt(max(0.0, float(w_after @ r_pos @ w_after)))
+    max_rho = max((abs(cp.correlation) for cp in corr_pairs), default=0.0)
+
+    return round(alpha, 5), {
+        "effective_risk_before": round(eff_before, 2),
+        "effective_risk_after": round(eff_after, 2),
+        "open_ledger_outlay": round(open_sum, 2),
+        "max_pair_correlation": round(max_rho, 3),
+        "scale_factor": round(alpha, 4),
+    }
+
+
 def _compute_parlay_confidence(
     *,
     num_legs: int,
@@ -725,6 +815,15 @@ def evaluate_predictions_parlay(
     am_equiv = prob_to_american_odds(all_in_cost)
     eff_decimal = round(1.0 / max(0.01, all_in_cost), 4)
 
+    # Compounded market/fee margin across legs (Section 07: 1 - prod(p_fair_k * d_k))
+    # Uses sharp/anchor probabilities when available (fallback to model_prob) against all-in leg odds.
+    leg_fair_ret_prod = 1.0
+    for idx, lg in enumerate(legs):
+        p_ref = clamp_prob(lg.anchor_prob if lg.anchor_prob is not None else leg_probs[idx], 0.005)
+        l_dec_eff = 1.0 / max(0.01, leg_asks[idx] + leg_fees[idx])
+        leg_fair_ret_prod *= p_ref * l_dec_eff
+    compounded_margin_pct = round(max(0.0, 1.0 - leg_fair_ret_prod), 4)
+
     conf_score, conf_tier = _compute_parlay_confidence(
         num_legs=n,
         joint_prob=joint_prob,
@@ -781,6 +880,7 @@ def evaluate_predictions_parlay(
         "is_custom_combo_ask": custom_combo_ask is not None and pricing_structure == "COMBO_CONTRACT",
         "fee_per_contract": effective_fee,
         "fee_drag": fee_drag,
+        "compounded_margin_pct": compounded_margin_pct,
         "all_in_cost": all_in_cost,
         "breakeven_prob": breakeven_prob,
         "effective_decimal_odds": eff_decimal,
@@ -1003,6 +1103,13 @@ def evaluate_sportsbook_parlay(
     fair_am = prob_to_american_odds(joint_prob)
     prob_edge = round(joint_prob - implied_prob, 4)
 
+    # Compounded sportsbook vig/margin across legs (Section 07: 1 - prod(p_fair_k * d_k))
+    sb_fair_ret_prod = 1.0
+    for idx, lg in enumerate(legs):
+        p_ref = clamp_prob(lg.anchor_prob if lg.anchor_prob is not None else leg_probs[idx], 0.005)
+        sb_fair_ret_prod *= p_ref * leg_decimals[idx]
+    compounded_margin_pct = round(max(0.0, 1.0 - sb_fair_ret_prod), 4)
+
     if is_bonus_bet:
         # Expected cash yield per $1 of bonus bet face value (profit-only payout)
         ev_pct = round(joint_prob * b, 4)
@@ -1083,6 +1190,7 @@ def evaluate_sportsbook_parlay(
         "effective_american_odds": eff_am,
         "implied_prob": implied_prob,
         "fair_american_odds": fair_am,
+        "compounded_margin_pct": compounded_margin_pct,
         "independent_model_prob": round(indep_prob, 4),
         "joint_model_prob": round(joint_prob, 4),
         "joint_conservative_prob": round(joint_cons_prob, 4),

@@ -45,6 +45,7 @@ class NFLGamePrediction:
     factors: list[ReasonFactor] | None = None
     live_summary: str = ""
     weather_underpriced_under: bool = False
+    prob_sigma: float = 0.022
 
 
 class NFLGameModel:
@@ -81,6 +82,7 @@ class NFLGameModel:
         self.win_clf: CalibratedClassifierCV | None = None
         self.residual_std: float = 13.1
         self.total_std: float = 9.8
+        self.calibration_se: float = 0.022
         self.league_pts: float = 22.2
         self.empirical_residuals: np.ndarray = np.array([], dtype=float)
         self.latest_team_state: dict[str, dict[str, float]] = {}
@@ -267,11 +269,26 @@ class NFLGameModel:
         self.is_fitted = True
 
         in_sample_probs = self.win_clf.predict_proba(X)[:, 1]
+        margin_probs = 1.0 - norm.cdf(0.0, loc=preds_margin, scale=self.residual_std)
+        ens_disagree = float(np.sqrt(np.mean((0.5 * (in_sample_probs - margin_probs)) ** 2)))
+        # Binned calibration error (RMS difference between predicted prob & realized win rate)
+        fav_p = np.where(in_sample_probs >= 0.5, in_sample_probs, 1.0 - in_sample_probs)
+        fav_y = np.where(in_sample_probs >= 0.5, y_win, 1 - y_win)
+        bin_edges = np.linspace(0.50, 0.90, 5)
+        bin_sq_errs: list[float] = []
+        for i in range(len(bin_edges) - 1):
+            m = (fav_p >= bin_edges[i]) & (fav_p < bin_edges[i + 1] if i < len(bin_edges) - 2 else fav_p <= 1.0)
+            if int(np.sum(m)) >= 8:
+                bin_sq_errs.append(float(np.mean(fav_p[m]) - np.mean(fav_y[m])) ** 2)
+        rms_cal = float(np.sqrt(np.mean(bin_sq_errs))) if bin_sq_errs else 0.020
+        self.calibration_se = round(max(0.012, min(0.045, float(np.hypot(rms_cal, ens_disagree)))), 4)
+
         brier = float(np.mean((in_sample_probs - y_win) ** 2))
         return {
             "n_games": float(len(completed)),
             "margin_std": round(self.residual_std, 3),
             "total_std": round(self.total_std, 3),
+            "calibration_se": self.calibration_se,
             "brier": round(brier, 4),
         }
 
@@ -690,6 +707,20 @@ class NFLGameModel:
                 f"The model projects a final score of {h} {0.5*(exp_total+exp_margin):.1f} to {a} {0.5*(exp_total-exp_margin):.1f}."
             )
 
+        # Per-game empirical probability error sigma_p (calibration SE + ensemble disagreement + injury/live volatility)
+        base_cal_se = float(getattr(self, "calibration_se", 0.022))
+        ens_se = 0.5 * abs(clf_prob - margin_win_prob)
+        inj_se = max(0.0, 1.0 - injury_clarity) * 0.05
+        live_se = 0.0
+        if is_live and live_state is not None:
+            live_pbp_check = live_state.get("live_win_prob")
+            pbp_gap = 0.5 * abs(float(live_pbp_check) - home_win_prob) if live_pbp_check is not None else 0.0
+            live_se = float(np.hypot(0.012, pbp_gap))
+        prob_sigma = round(
+            float(min(0.12, max(0.010, np.sqrt(base_cal_se**2 + ens_se**2 + inj_se**2 + live_se**2)))),
+            4,
+        )
+
         return NFLGamePrediction(
             home_team=h,
             away_team=a,
@@ -706,6 +737,7 @@ class NFLGameModel:
             factors=factors,
             live_summary=live_summary,
             weather_underpriced_under=wx.is_market_underpriced_under,
+            prob_sigma=prob_sigma,
         )
 
     def save(self, path: Path | None = None) -> Path:

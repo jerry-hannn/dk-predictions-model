@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -45,7 +46,11 @@ CREATE TABLE IF NOT EXISTS trades (
     is_bonus_bet INTEGER NOT NULL DEFAULT 0,
     strategy_tag TEXT NOT NULL DEFAULT 'EV',
     group_id TEXT,
-    closing_odds_american INTEGER
+    closing_odds_american INTEGER,
+    closing_sharp_prob REAL,
+    closing_captured_at REAL,
+    entry_anchor_prob REAL,
+    event_id TEXT
 );
 """
 
@@ -86,7 +91,11 @@ CREATE TABLE IF NOT EXISTS predictions_snapshot (
     confidence_tier TEXT NOT NULL,
     drivers_json TEXT NOT NULL,
     injury_notes TEXT,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    closing_sharp_prob REAL,
+    closing_captured_at REAL,
+    clv_prob_shift REAL,
+    clv_price_ratio REAL
 );
 
 {TRADES_TABLE_SQL}
@@ -104,6 +113,25 @@ CREATE TABLE IF NOT EXISTS line_overrides (
     side TEXT,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS odds_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at REAL NOT NULL,
+    sport TEXT NOT NULL,
+    odds_event_id TEXT NOT NULL,
+    home_team TEXT NOT NULL,
+    away_team TEXT NOT NULL,
+    commence_time TEXT NOT NULL,
+    market_type TEXT NOT NULL,
+    book_key TEXT NOT NULL,
+    is_sharp INTEGER NOT NULL DEFAULT 0,
+    line_value REAL,
+    price_a INTEGER NOT NULL,
+    price_b INTEGER NOT NULL,
+    devig_prob_a REAL NOT NULL,
+    devig_method_spread REAL NOT NULL DEFAULT 0.0,
+    overround REAL NOT NULL DEFAULT 0.0
+);
 """
 
 # Secondary indexes on frequently filtered/sorted columns. Created after the trades
@@ -112,10 +140,15 @@ CREATE TABLE IF NOT EXISTS line_overrides (
 INDEX_SQL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_predictions_slate "
     "ON predictions_snapshot (slate_date, confidence_score DESC, net_edge DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_predictions_event ON predictions_snapshot (sport, event_id)",
     "CREATE INDEX IF NOT EXISTS idx_api_cache_expires ON api_cache (expires_at)",
     "CREATE INDEX IF NOT EXISTS idx_trades_venue ON trades (venue, id)",
     "CREATE INDEX IF NOT EXISTS idx_trades_group ON trades (group_id)",
     "CREATE INDEX IF NOT EXISTS idx_line_overrides_updated ON line_overrides (updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_odds_history_lookup "
+    "ON odds_history (sport, home_team, away_team, market_type, recorded_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_odds_history_event "
+    "ON odds_history (sport, odds_event_id, recorded_at DESC)",
 )
 
 # Expired cache rows are kept around this long so `allow_stale=True` fallbacks keep
@@ -175,6 +208,7 @@ class Database:
             # and concurrent processes cannot both attempt the migration.
             conn.execute("BEGIN IMMEDIATE")
             self._migrate_trades_table(conn)
+            self._migrate_predictions_table(conn)
             for stmt in INDEX_SQL:
                 try:
                     conn.execute(stmt)
@@ -190,7 +224,7 @@ class Database:
         """
         Idempotent migration upgrading legacy DKeX-only `trades` tables (with strict
         CHECK constraints) to the unified multi-venue (DKeX / DraftKings / FanDuel) schema
-        while preserving 100% of existing rows and autoincrement IDs.
+        and adding normalized CLV columns while preserving 100% of existing rows and IDs.
         """
         cols = {
             str(r["name"])
@@ -207,54 +241,86 @@ class Database:
             or "'PUSH'" not in table_sql
             or "CHECK(side IN" in table_sql
         )
-        if not needs_rebuild:
+        if needs_rebuild:
+            conn.execute("DROP TABLE IF EXISTS trades_migrated")
+            conn.execute(
+                TRADES_TABLE_SQL.replace(
+                    "CREATE TABLE IF NOT EXISTS trades", "CREATE TABLE trades_migrated"
+                )
+            )
+
+            # Copy all columns that exist in the legacy table; newly added columns receive defaults
+            target_cols = [
+                "id",
+                "created_at",
+                "sport",
+                "event_name",
+                "market_type",
+                "selection_label",
+                "side",
+                "entry_price",
+                "fee_per_contract",
+                "contracts",
+                "total_cost",
+                "model_prob",
+                "fair_exit_price",
+                "closing_price",
+                "status",
+                "exit_or_settle_price",
+                "exit_fee_per_contract",
+                "pnl",
+                "notes",
+                "venue",
+                "bet_format",
+                "odds_american",
+                "stake",
+                "potential_payout",
+                "is_bonus_bet",
+                "strategy_tag",
+                "group_id",
+                "closing_odds_american",
+                "closing_sharp_prob",
+                "closing_captured_at",
+                "entry_anchor_prob",
+                "event_id",
+            ]
+            shared = [c for c in target_cols if c in cols]
+            col_list = ", ".join(shared)
+            conn.execute(
+                f"INSERT INTO trades_migrated ({col_list}) SELECT {col_list} FROM trades"
+            )
+            conn.execute("DROP TABLE trades")
+            conn.execute("ALTER TABLE trades_migrated RENAME TO trades")
             return
 
-        conn.execute("DROP TABLE IF EXISTS trades_migrated")
-        conn.execute(
-            TRADES_TABLE_SQL.replace(
-                "CREATE TABLE IF NOT EXISTS trades", "CREATE TABLE trades_migrated"
-            )
+        # Additive CLV columns on already-migrated multi-venue tables (no rebuild needed)
+        extra_cols = (
+            ("closing_sharp_prob", "REAL"),
+            ("closing_captured_at", "REAL"),
+            ("entry_anchor_prob", "REAL"),
+            ("event_id", "TEXT"),
         )
+        for col_name, col_type in extra_cols:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_type}")
 
-        # Copy all columns that exist in the legacy table; newly added columns receive defaults
-        target_cols = [
-            "id",
-            "created_at",
-            "sport",
-            "event_name",
-            "market_type",
-            "selection_label",
-            "side",
-            "entry_price",
-            "fee_per_contract",
-            "contracts",
-            "total_cost",
-            "model_prob",
-            "fair_exit_price",
-            "closing_price",
-            "status",
-            "exit_or_settle_price",
-            "exit_fee_per_contract",
-            "pnl",
-            "notes",
-            "venue",
-            "bet_format",
-            "odds_american",
-            "stake",
-            "potential_payout",
-            "is_bonus_bet",
-            "strategy_tag",
-            "group_id",
-            "closing_odds_american",
-        ]
-        shared = [c for c in target_cols if c in cols]
-        col_list = ", ".join(shared)
-        conn.execute(
-            f"INSERT INTO trades_migrated ({col_list}) SELECT {col_list} FROM trades"
-        )
-        conn.execute("DROP TABLE trades")
-        conn.execute("ALTER TABLE trades_migrated RENAME TO trades")
+    @staticmethod
+    def _migrate_predictions_table(conn: sqlite3.Connection) -> None:
+        """Idempotently add automated CLV tracking columns to predictions_snapshot."""
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(predictions_snapshot)").fetchall()
+        }
+        for col_name, col_type in (
+            ("closing_sharp_prob", "REAL"),
+            ("closing_captured_at", "REAL"),
+            ("clv_prob_shift", "REAL"),
+            ("clv_price_ratio", "REAL"),
+        ):
+            if col_name not in cols:
+                conn.execute(
+                    f"ALTER TABLE predictions_snapshot ADD COLUMN {col_name} {col_type}"
+                )
 
     # --- Persistent UI settings helpers ---
     def get_app_settings(self) -> dict[str, str]:
@@ -511,6 +577,8 @@ class Database:
         is_bonus_bet: bool = False,
         strategy_tag: str = "EV",
         group_id: str | None = None,
+        entry_anchor_prob: float | None = None,
+        event_id: str | None = None,
     ) -> dict[str, Any]:
         params = self._prepare_trade_params(
             created_at=created_at,
@@ -532,6 +600,8 @@ class Database:
             is_bonus_bet=is_bonus_bet,
             strategy_tag=strategy_tag,
             group_id=group_id,
+            entry_anchor_prob=entry_anchor_prob,
+            event_id=event_id,
         )
         with self._session() as conn:
             return self._insert_trade(conn, params)
@@ -559,6 +629,8 @@ class Database:
         is_bonus_bet: bool = False,
         strategy_tag: str = "EV",
         group_id: str | None = None,
+        entry_anchor_prob: float | None = None,
+        event_id: str | None = None,
     ) -> tuple[Any, ...]:
         """Validate & normalize a trade into INSERT parameters (raises ValueError before any write)."""
         norm_venue = cls._normalize_venue(venue)
@@ -599,6 +671,12 @@ class Database:
             pot_payout = round(eff_contracts * 1.0, 2)
             eff_fair_exit = float(fair_exit_price)
 
+        anchor_val = (
+            round(max(0.001, min(0.999, float(entry_anchor_prob))), 4)
+            if entry_anchor_prob is not None
+            else None
+        )
+
         return (
             created_at,
             sport.upper(),
@@ -621,6 +699,8 @@ class Database:
             1 if is_bonus_bet else 0,
             norm_strategy,
             group_id,
+            anchor_val,
+            str(event_id).strip() if event_id else None,
         )
 
     @staticmethod
@@ -632,8 +712,9 @@ class Database:
                 side, entry_price, fee_per_contract, contracts, total_cost,
                 model_prob, fair_exit_price, status, pnl, notes,
                 venue, bet_format, odds_american, stake, potential_payout,
-                is_bonus_bet, strategy_tag, group_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_bonus_bet, strategy_tag, group_id,
+                entry_anchor_prob, event_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             params,
         )
@@ -667,6 +748,8 @@ class Database:
         exit_fee_per_contract: float = 0.0,
         closing_price: float | None = None,
         closing_odds_american: int | None = None,
+        closing_opp_odds_american: int | None = None,
+        closing_sharp_prob: float | None = None,
         cashout_amount: float | None = None,
         notes: str | None = None,
     ) -> dict[str, Any] | None:
@@ -743,8 +826,34 @@ class Database:
                 if closing_odds_american is not None
                 else row["closing_odds_american"]
             )
-            if new_closing_am is not None and new_closing is None:
+            new_closing_sharp = (
+                round(max(0.001, min(0.999, float(closing_sharp_prob))), 4)
+                if closing_sharp_prob is not None
+                else row["closing_sharp_prob"]
+            )
+            new_closing_cap = row["closing_captured_at"]
+
+            # If both sides of the closing market are supplied, Shin-normalize to strip vig!
+            if (
+                closing_odds_american is not None
+                and closing_opp_odds_american is not None
+                and new_closing_sharp is None
+            ):
+                from src.data.odds_client import devig_american_pair
+
+                p_norm, _ = devig_american_pair(
+                    float(closing_odds_american), float(closing_opp_odds_american), method="shin"
+                )
+                new_closing_sharp = round(p_norm, 4)
+                new_closing = new_closing_sharp
+                new_closing_cap = round(time.time(), 1)
+            elif new_closing_sharp is not None and new_closing is None:
+                new_closing = new_closing_sharp
+                if new_closing_cap is None:
+                    new_closing_cap = round(time.time(), 1)
+            elif new_closing_am is not None and new_closing is None:
                 new_closing = round(american_to_implied_prob(new_closing_am), 4)
+
             new_notes = notes if notes is not None else row["notes"]
 
             conn.execute(
@@ -755,6 +864,8 @@ class Database:
                     exit_fee_per_contract = ?,
                     closing_price = ?,
                     closing_odds_american = ?,
+                    closing_sharp_prob = ?,
+                    closing_captured_at = ?,
                     pnl = ?,
                     notes = ?
                 WHERE id = ?
@@ -765,6 +876,8 @@ class Database:
                     exit_fee,
                     new_closing,
                     new_closing_am,
+                    new_closing_sharp,
+                    new_closing_cap,
                     pnl,
                     new_notes,
                     trade_id,
@@ -791,8 +904,33 @@ class Database:
         return [dict(r) for r in rows]
 
     @staticmethod
+    def _one_sided_significance(samples: list[float]) -> tuple[float | None, float | None, float | None]:
+        """Return (std_dev, t_stat, one_sided_p_value) for testing mean(samples) > 0."""
+        n = len(samples)
+        if n < 2:
+            return None, None, None
+        mean = sum(samples) / n
+        var = sum((x - mean) ** 2 for x in samples) / (n - 1)
+        std = math.sqrt(max(0.0, var))
+        if std < 1e-9:
+            if mean > 0:
+                return 0.0, 99.0, 0.0
+            return 0.0, 0.0, 0.5
+        t_stat = mean / (std / math.sqrt(n))
+        # Normal upper-tail CDF via erfc (accurate for moderate-to-large n without scipy import overhead)
+        p_val = 0.5 * math.erfc(t_stat / math.sqrt(2.0))
+        return round(std, 4), round(t_stat, 2), round(p_val, 4)
+
+    @staticmethod
+    def _required_sample_size_1pct(sigma: float, edge: float) -> int | None:
+        """One-sided 1% significance sample size: n = ceil((2.33 * sigma / edge)^2)."""
+        if sigma <= 0.0 or edge <= 1e-5:
+            return None
+        return int(math.ceil((2.3263 * sigma / edge) ** 2))
+
+    @classmethod
     def _summarize_trade_subset(
-        trades: list[dict[str, Any]], starting_bankroll: float
+        cls, trades: list[dict[str, Any]], starting_bankroll: float
     ) -> dict[str, Any]:
         settled_statuses = ("WON", "LOST", "SOLD", "PUSH", "VOID", "CASHOUT")
         settled = [t for t in trades if t["status"] in settled_statuses]
@@ -817,16 +955,84 @@ class Database:
             if total_settled_outlay > 0
             else 0.0
         )
-        clv_samples = [
-            float(t["closing_price"]) - float(t["entry_price"])
-            for t in trades
-            if t.get("closing_price") is not None
-        ]
+
+        # Raw & normalized fee-adjusted CLV metrics (Section 08: probability shift & price ratio)
+        raw_clv_samples: list[float] = []
+        net_clv_samples: list[float] = []
+        price_ratio_samples: list[float] = []
+        for t in trades:
+            p_close_raw = t.get("closing_sharp_prob")
+            if p_close_raw is None:
+                p_close_raw = t.get("closing_price")
+            if p_close_raw is None:
+                continue
+            p_close = float(p_close_raw)
+            entry_px = float(t["entry_price"])
+            bet_fmt = str(t.get("bet_format") or "CONTRACT").upper()
+            fee = float(t.get("fee_per_contract") or 0.0) if bet_fmt == "CONTRACT" else 0.0
+            all_in_entry = min(0.999, max(0.005, entry_px + fee))
+
+            raw_clv_samples.append(p_close - entry_px)
+            net_clv_samples.append(p_close - all_in_entry)
+            # d_entry / d_close_fair - 1 = (1/all_in_entry) / (1/p_close) - 1 = p_close / all_in_entry - 1
+            price_ratio_samples.append((p_close / all_in_entry) - 1.0)
+
         avg_clv_cents = (
-            round((sum(clv_samples) / len(clv_samples)) * 100, 2)
-            if clv_samples
+            round((sum(raw_clv_samples) / len(raw_clv_samples)) * 100, 2)
+            if raw_clv_samples
             else None
         )
+        avg_clv_net_cents = (
+            round((sum(net_clv_samples) / len(net_clv_samples)) * 100, 2)
+            if net_clv_samples
+            else None
+        )
+        avg_clv_prob_shift = (
+            round(sum(net_clv_samples) / len(net_clv_samples), 4)
+            if net_clv_samples
+            else None
+        )
+        avg_clv_price_ratio = (
+            round(sum(price_ratio_samples) / len(price_ratio_samples), 4)
+            if price_ratio_samples
+            else None
+        )
+        clv_positive_rate = (
+            round(sum(1 for x in net_clv_samples if x > 0.0) / len(net_clv_samples), 4)
+            if net_clv_samples
+            else None
+        )
+        _, clv_t_stat, clv_p_val = cls._one_sided_significance(net_clv_samples)
+
+        # Per-bet unit returns & sample-size significance diagnostics (Section 09)
+        unit_returns: list[float] = []
+        for t in decided:
+            cost = float(t["total_cost"])
+            if cost > 0:
+                unit_returns.append(float(t["pnl"]) / cost)
+        pnl_std, pnl_t_stat, pnl_p_val = cls._one_sided_significance(unit_returns)
+
+        # Typical binary bet return std (~0.89 at -125) used as fallback until >=5 settled trades exist
+        eff_sigma = pnl_std if (pnl_std is not None and len(unit_returns) >= 5) else 0.89
+        # Use observed net CLV price ratio or ROI (whichever is positive) as reference edge; fallback 3%
+        obs_edge = (
+            avg_clv_price_ratio
+            if (avg_clv_price_ratio is not None and avg_clv_price_ratio > 0.005)
+            else (roi_pct if roi_pct > 0.005 else 0.03)
+        )
+        req_bets_1pct = cls._required_sample_size_1pct(eff_sigma, obs_edge)
+        sample_adequacy_pct = (
+            round(min(100.0, (len(decided) / req_bets_1pct) * 100.0), 1)
+            if req_bets_1pct and req_bets_1pct > 0
+            else 0.0
+        )
+        sample_benchmarks = {
+            "edge_1pct": cls._required_sample_size_1pct(eff_sigma, 0.01),
+            "edge_2pct": cls._required_sample_size_1pct(eff_sigma, 0.02),
+            "edge_3pct": cls._required_sample_size_1pct(eff_sigma, 0.03),
+            "edge_5pct": cls._required_sample_size_1pct(eff_sigma, 0.05),
+        }
+
         return {
             "starting_bankroll": round(starting_bankroll, 2),
             "current_bankroll": round(starting_bankroll + realized_pnl, 2),
@@ -834,10 +1040,24 @@ class Database:
             "open_exposure": open_exposure,
             "open_trades_count": len(open_trades),
             "settled_trades_count": len(settled),
+            "decided_trades_count": len(decided),
             "hit_rate": hit_rate,
             "expected_win_rate": expected_win_rate,
             "roi_pct": roi_pct,
             "avg_clv_cents": avg_clv_cents,
+            "avg_clv_net_cents": avg_clv_net_cents,
+            "avg_clv_prob_shift": avg_clv_prob_shift,
+            "avg_clv_price_ratio": avg_clv_price_ratio,
+            "clv_sample_count": len(net_clv_samples),
+            "clv_positive_rate": clv_positive_rate,
+            "clv_t_stat": clv_t_stat,
+            "clv_p_value": clv_p_val,
+            "pnl_return_std": pnl_std,
+            "pnl_t_stat": pnl_t_stat,
+            "pnl_p_value": pnl_p_val,
+            "required_bets_1pct": req_bets_1pct,
+            "sample_adequacy_pct": sample_adequacy_pct,
+            "sample_benchmarks": sample_benchmarks,
         }
 
     def ledger_summary(
@@ -869,3 +1089,430 @@ class Database:
         }
         overall["by_venue"] = by_venue
         return overall
+
+    # --- Phase 2: Odds History Archiving & Automated Normalized CLV Capture ---
+
+    def record_odds_snapshot(
+        self,
+        sport: str,
+        odds_events: list[dict[str, Any]],
+        *,
+        recorded_at: float | None = None,
+        min_interval_seconds: float = 120.0,
+    ) -> int:
+        """
+        Archive de-vigged h2h, spreads, and totals per bookmaker into `odds_history` so every
+        live Odds API refresh builds a timestamped open-to-close dataset for CLV & line-move analysis.
+        Throttled per (sport, odds_event_id) by `min_interval_seconds` to keep DB size lean.
+        """
+        if not odds_events:
+            return 0
+
+        from src.data.odds_client import (
+            SHARP_BOOK_KEYS,
+            _safe_american,
+            _safe_point,
+            _teams_match,
+            devig_pair_diagnostics,
+        )
+
+        sport_u = sport.upper()
+        now_ts = round(time.time(), 1) if recorded_at is None else float(recorded_at)
+        rows_to_insert: list[tuple[Any, ...]] = []
+
+        with self._session() as conn:
+            last_by_event: dict[str, float] = {}
+            if min_interval_seconds > 0.0:
+                existing = conn.execute(
+                    "SELECT odds_event_id, MAX(recorded_at) AS last_ts "
+                    "FROM odds_history WHERE sport = ? GROUP BY odds_event_id",
+                    (sport_u,),
+                ).fetchall()
+                last_by_event = {
+                    str(r["odds_event_id"]): float(r["last_ts"])
+                    for r in existing
+                    if r["last_ts"] is not None
+                }
+
+            for ev in odds_events:
+                if not isinstance(ev, dict):
+                    continue
+                ev_id = str(ev.get("id") or "").strip()
+                home_team = str(ev.get("home_team") or "").strip()
+                away_team = str(ev.get("away_team") or "").strip()
+                commence = str(ev.get("commence_time") or "").strip()
+                if not ev_id or not home_team or not away_team:
+                    continue
+                if min_interval_seconds > 0.0:
+                    prev_ts = last_by_event.get(ev_id)
+                    if prev_ts is not None and (now_ts - prev_ts) < min_interval_seconds:
+                        continue
+
+                for book in (ev.get("bookmakers") or []):
+                    bkey = str(book.get("key", "")).lower()
+                    if not bkey:
+                        continue
+                    is_sharp = 1 if bkey in SHARP_BOOK_KEYS else 0
+
+                    for mkt in (book.get("markets") or []):
+                        mkey = str(mkt.get("key") or "").lower()
+                        outcomes = mkt.get("outcomes") or []
+                        if len(outcomes) != 2 or mkey not in ("h2h", "spreads", "totals"):
+                            continue
+
+                        line_val: float | None = None
+                        if mkey in ("h2h", "spreads"):
+                            out_a = next(
+                                (o for o in outcomes if _teams_match(str(o.get("name", "")), home_team)),
+                                None,
+                            )
+                            out_b = next((o for o in outcomes if o is not out_a), None)
+                            if mkey == "spreads":
+                                line_val = _safe_point(out_a.get("point")) if out_a else None
+                                if line_val is None:
+                                    continue
+                        else:
+                            out_a = next(
+                                (o for o in outcomes if str(o.get("name", "")).lower() == "over"),
+                                None,
+                            )
+                            out_b = next(
+                                (o for o in outcomes if str(o.get("name", "")).lower() == "under"),
+                                None,
+                            )
+                            line_val = _safe_point(out_a.get("point")) if out_a else None
+                            if line_val is None:
+                                continue
+
+                        px_a = _safe_american(out_a.get("price")) if out_a else None
+                        px_b = _safe_american(out_b.get("price")) if out_b else None
+                        if px_a is None or px_b is None:
+                            continue
+
+                        qa = american_to_implied_prob(px_a)
+                        qb = american_to_implied_prob(px_b)
+                        diag = devig_pair_diagnostics(qa, qb)
+                        rows_to_insert.append(
+                            (
+                                now_ts,
+                                sport_u,
+                                ev_id,
+                                home_team,
+                                away_team,
+                                commence,
+                                mkey,
+                                bkey,
+                                is_sharp,
+                                line_val,
+                                int(round(px_a)),
+                                int(round(px_b)),
+                                round(float(diag["shin_a"]), 5),
+                                round(float(diag["method_spread"]), 5),
+                                round(float(diag["overround"]), 5),
+                            )
+                        )
+
+            if rows_to_insert:
+                conn.executemany(
+                    """
+                    INSERT INTO odds_history (
+                        recorded_at, sport, odds_event_id, home_team, away_team,
+                        commence_time, market_type, book_key, is_sharp, line_value,
+                        price_a, price_b, devig_prob_a, devig_method_spread, overround
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+        return len(rows_to_insert)
+
+    def get_latest_prestart_sharp_close(
+        self,
+        *,
+        sport: str,
+        home_team: str,
+        away_team: str,
+        market_type: str = "h2h",
+        commence_cutoff_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Retrieve the latest normalized sharp consensus snapshot recorded prior to game start
+        for a matchup + market from `odds_history`. Prioritizes genuine sharp books (`is_sharp=1`).
+        """
+        from src.data.odds_client import BOOK_SHARPNESS_WEIGHTS
+
+        sport_u = sport.upper()
+        mkey = market_type.lower()
+        params: list[Any] = [sport_u, home_team, away_team, mkey]
+        cutoff_clause = ""
+        if commence_cutoff_ts is not None:
+            cutoff_clause = " AND recorded_at <= ?"
+            params.append(float(commence_cutoff_ts))
+
+        with self._session() as conn:
+            latest_row = conn.execute(
+                f"SELECT MAX(recorded_at) AS max_ts FROM odds_history "
+                f"WHERE sport = ? AND home_team = ? AND away_team = ? AND market_type = ?{cutoff_clause}",
+                tuple(params),
+            ).fetchone()
+            if latest_row is None or latest_row["max_ts"] is None:
+                return None
+            max_ts = float(latest_row["max_ts"])
+            rows = conn.execute(
+                "SELECT book_key, is_sharp, line_value, devig_prob_a, devig_method_spread, recorded_at "
+                "FROM odds_history "
+                "WHERE sport = ? AND home_team = ? AND away_team = ? AND market_type = ? "
+                "AND recorded_at >= ? AND recorded_at <= ?",
+                (sport_u, home_team, away_team, mkey, max_ts - 5.0, max_ts),
+            ).fetchall()
+
+        if not rows:
+            return None
+
+        sharp_rows = [r for r in rows if int(r["is_sharp"]) == 1]
+        non_dkfd_rows = [
+            r for r in rows if str(r["book_key"]).lower() not in ("draftkings", "fanduel")
+        ]
+        pool = sharp_rows if sharp_rows else (non_dkfd_rows if non_dkfd_rows else rows)
+
+        w_num, w_den = 0.0, 0.0
+        lines: list[float] = []
+        for r in pool:
+            bkey = str(r["book_key"]).lower()
+            w = BOOK_SHARPNESS_WEIGHTS.get(bkey, 1.0)
+            w_num += w * float(r["devig_prob_a"])
+            w_den += w
+            if r["line_value"] is not None:
+                lines.append(float(r["line_value"]))
+
+        if w_den <= 0.0:
+            return None
+
+        return {
+            "closing_prob_a": round(w_num / w_den, 4),
+            "closing_line": round(sum(lines) / len(lines), 2) if lines else None,
+            "captured_at": max_ts,
+            "source_tier": "SHARP" if sharp_rows else ("RETAIL_EX_DKFD" if non_dkfd_rows else "ALL_BOOKS"),
+            "books_used": len(pool),
+        }
+
+    def get_odds_history_stats(self) -> dict[str, Any]:
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total_rows, "
+                "COUNT(DISTINCT odds_event_id) AS events_tracked, "
+                "SUM(CASE WHEN is_sharp = 1 THEN 1 ELSE 0 END) AS sharp_rows, "
+                "MAX(recorded_at) AS last_recorded_at "
+                "FROM odds_history"
+            ).fetchone()
+        total = int(row["total_rows"] or 0) if row else 0
+        sharp = int(row["sharp_rows"] or 0) if row else 0
+        return {
+            "total_snapshots": total,
+            "events_tracked": int(row["events_tracked"] or 0) if row else 0,
+            "sharp_snapshots": sharp,
+            "sharp_coverage_pct": round((sharp / total) * 100.0, 1) if total > 0 else 0.0,
+            "last_recorded_at": float(row["last_recorded_at"]) if (row and row["last_recorded_at"]) else None,
+        }
+
+    @staticmethod
+    def _closing_prob_for_pick_side(
+        *,
+        market_type: str,
+        side: str,
+        selection_label: str,
+        home_abbr: str,
+        away_abbr: str,
+        sharp_home_win_prob: float | None,
+        sharp_home_cover_prob: float | None,
+        sharp_over_prob: float | None,
+    ) -> float | None:
+        mt = str(market_type or "").lower()
+        sd = str(side or "").upper()
+        lbl = str(selection_label or "").upper()
+
+        if "moneyline" in mt or "winner" in mt or "h2h" in mt:
+            if sharp_home_win_prob is None:
+                return None
+            ph = max(0.005, min(0.995, float(sharp_home_win_prob)))
+            if sd in ("YES", "HOME"):
+                return ph
+            if sd in ("NO", "AWAY"):
+                return 1.0 - ph
+            if home_abbr and home_abbr.upper() in lbl.split():
+                return ph
+            if away_abbr and away_abbr.upper() in lbl.split():
+                return 1.0 - ph
+            return None
+
+        if "spread" in mt:
+            if sharp_home_cover_prob is None:
+                return None
+            pc = max(0.005, min(0.995, float(sharp_home_cover_prob)))
+            if sd in ("YES", "HOME"):
+                return pc
+            if sd in ("NO", "AWAY"):
+                return 1.0 - pc
+            return None
+
+        if "total" in mt:
+            if sharp_over_prob is None:
+                return None
+            po = max(0.005, min(0.995, float(sharp_over_prob)))
+            if sd in ("YES", "OVER"):
+                return po
+            if sd in ("NO", "UNDER"):
+                return 1.0 - po
+            return None
+
+        return None
+
+    def capture_closing_line_for_event(
+        self,
+        *,
+        sport: str,
+        event_id: str | None = None,
+        event_name: str = "",
+        home_abbr: str = "",
+        away_abbr: str = "",
+        sharp_home_win_prob: float | None = None,
+        sharp_home_cover_prob: float | None = None,
+        sharp_over_prob: float | None = None,
+        captured_at: float | None = None,
+    ) -> dict[str, int]:
+        """
+        Stamp normalized pre-start sharp closing probabilities onto matching `predictions_snapshot`
+        rows and `trades` rows that do not yet have a captured closing price.
+        """
+        sport_u = sport.upper()
+        now_ts = round(time.time(), 1) if captured_at is None else float(captured_at)
+        preds_updated = 0
+        trades_updated = 0
+        ev_id_str = str(event_id or "").strip()
+        ev_name_low = str(event_name or "").strip().lower()
+        short_low = f"{away_abbr} @ {home_abbr}".lower() if (away_abbr and home_abbr) else ""
+
+        with self._session() as conn:
+            # 1. Update predictions_snapshot rows missing closing_sharp_prob
+            pred_rows = conn.execute(
+                "SELECT pick_id, event_id, event_name, market_type, selection_label, "
+                "recommended_side, contract_price, fee_per_contract "
+                "FROM predictions_snapshot "
+                "WHERE sport = ? AND closing_sharp_prob IS NULL",
+                (sport_u,),
+            ).fetchall()
+
+            for pr in pred_rows:
+                row_eid = str(pr["event_id"] or "").strip()
+                row_ename = str(pr["event_name"] or "").strip().lower()
+                matched = (
+                    (ev_id_str and row_eid == ev_id_str)
+                    or (ev_name_low and row_ename == ev_name_low)
+                    or (short_low and short_low in row_ename)
+                )
+                if not matched:
+                    continue
+                p_close = self._closing_prob_for_pick_side(
+                    market_type=str(pr["market_type"]),
+                    side=str(pr["recommended_side"]),
+                    selection_label=str(pr["selection_label"]),
+                    home_abbr=home_abbr,
+                    away_abbr=away_abbr,
+                    sharp_home_win_prob=sharp_home_win_prob,
+                    sharp_home_cover_prob=sharp_home_cover_prob,
+                    sharp_over_prob=sharp_over_prob,
+                )
+                if p_close is None:
+                    continue
+                all_in_entry = min(
+                    0.999, max(0.005, float(pr["contract_price"]) + float(pr["fee_per_contract"] or 0.0))
+                )
+                clv_shift = round(p_close - all_in_entry, 4)
+                clv_ratio = round((p_close / all_in_entry) - 1.0, 4)
+                conn.execute(
+                    "UPDATE predictions_snapshot "
+                    "SET closing_sharp_prob = ?, closing_captured_at = ?, "
+                    "clv_prob_shift = ?, clv_price_ratio = ? "
+                    "WHERE pick_id = ?",
+                    (round(p_close, 4), now_ts, clv_shift, clv_ratio, pr["pick_id"]),
+                )
+                preds_updated += 1
+
+            # 2. Update trades missing closing_sharp_prob
+            trade_rows = conn.execute(
+                "SELECT id, event_id, event_name, market_type, selection_label, side, closing_price "
+                "FROM trades "
+                "WHERE sport = ? AND closing_sharp_prob IS NULL",
+                (sport_u,),
+            ).fetchall()
+
+            for tr in trade_rows:
+                row_eid = str(tr["event_id"] or "").strip()
+                row_ename = str(tr["event_name"] or "").strip().lower()
+                matched = (
+                    (ev_id_str and row_eid and row_eid == ev_id_str)
+                    or (ev_name_low and row_ename == ev_name_low)
+                    or (short_low and (row_ename == short_low or short_low in row_ename))
+                )
+                if not matched:
+                    continue
+                p_close = self._closing_prob_for_pick_side(
+                    market_type=str(tr["market_type"]),
+                    side=str(tr["side"]),
+                    selection_label=str(tr["selection_label"]),
+                    home_abbr=home_abbr,
+                    away_abbr=away_abbr,
+                    sharp_home_win_prob=sharp_home_win_prob,
+                    sharp_home_cover_prob=sharp_home_cover_prob,
+                    sharp_over_prob=sharp_over_prob,
+                )
+                if p_close is None:
+                    continue
+                p_close_r = round(p_close, 4)
+                new_closing_px = tr["closing_price"] if tr["closing_price"] is not None else p_close_r
+                conn.execute(
+                    "UPDATE trades "
+                    "SET closing_sharp_prob = ?, closing_captured_at = ?, closing_price = ? "
+                    "WHERE id = ?",
+                    (p_close_r, now_ts, new_closing_px, tr["id"]),
+                )
+                trades_updated += 1
+
+        return {"predictions_updated": preds_updated, "trades_updated": trades_updated}
+
+    def predictions_clv_summary(self, sport: str | None = None) -> dict[str, Any]:
+        """Summarize automated normalized CLV across all saved predictions_snapshot picks."""
+        query = (
+            "SELECT sport, market_type, confidence_tier, contract_price, fee_per_contract, "
+            "model_prob, closing_sharp_prob, clv_prob_shift, clv_price_ratio "
+            "FROM predictions_snapshot WHERE closing_sharp_prob IS NOT NULL"
+        )
+        params: tuple[Any, ...] = ()
+        if sport and sport.lower() != "all":
+            query += " AND sport = ?"
+            params = (sport.upper(),)
+
+        with self._session() as conn:
+            rows = conn.execute(query, params).fetchall()
+            total_saved = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM predictions_snapshot"
+                + (" WHERE sport = ?" if params else ""),
+                params,
+            ).fetchone()
+
+        shifts = [float(r["clv_prob_shift"]) for r in rows if r["clv_prob_shift"] is not None]
+        ratios = [float(r["clv_price_ratio"]) for r in rows if r["clv_price_ratio"] is not None]
+        _, t_stat, p_val = self._one_sided_significance(shifts)
+
+        return {
+            "total_predictions_saved": int(total_saved["cnt"] or 0) if total_saved else 0,
+            "captured_count": len(shifts),
+            "avg_clv_prob_shift": round(sum(shifts) / len(shifts), 4) if shifts else None,
+            "avg_clv_cents": round((sum(shifts) / len(shifts)) * 100.0, 2) if shifts else None,
+            "avg_clv_price_ratio": round(sum(ratios) / len(ratios), 4) if ratios else None,
+            "positive_clv_rate": (
+                round(sum(1 for x in shifts if x > 0.0) / len(shifts), 4) if shifts else None
+            ),
+            "clv_t_stat": t_stat,
+            "clv_p_value": p_val,
+            "odds_history": self.get_odds_history_stats(),
+        }

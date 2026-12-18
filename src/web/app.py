@@ -149,7 +149,7 @@ class ConfigUpdateRequest(BaseModel):
     kelly_fraction: Optional[float] = Field(None, ge=0.05, le=1.0)
     max_single_bet_pct: Optional[float] = Field(None, ge=0.01, le=0.25)
     max_same_game_pct: Optional[float] = Field(None, ge=0.01, le=0.35)
-    min_win_prob: Optional[float] = Field(None, ge=0.50, le=0.95)
+    min_win_prob: Optional[float] = Field(None, ge=0.15, le=0.95)
     min_net_edge: Optional[float] = Field(None, ge=-0.10, le=0.30)
     traditional_sportsbooks_enabled: Optional[bool] = None
     dk_bankroll: Optional[float] = Field(None, ge=0.0)
@@ -158,6 +158,9 @@ class ConfigUpdateRequest(BaseModel):
     min_arb_roi: Optional[float] = Field(None, ge=0.0, le=0.20)
     min_sb_ev_edge: Optional[float] = Field(None, ge=0.0, le=0.25)
     include_dkex_cross_arb: Optional[bool] = None
+    include_sharp_eu_books: Optional[bool] = None
+    ev_first_mode: Optional[bool] = None
+    max_consensus_divergence: Optional[float] = Field(None, ge=0.0, le=0.35)
     the_odds_api_key: Optional[str] = None
     the_odds_api_keys: Optional[list[str]] = None
     add_the_odds_api_keys: Optional[list[str]] = None
@@ -170,9 +173,10 @@ class ContractEvalRequest(BaseModel):
     contract_price: float = Field(..., ge=0.01, le=0.99)
     fee_per_contract: float = Field(0.015, ge=0.0, le=0.10)
     bankroll: float = Field(25.0, gt=0.0)
-    min_win_prob: float = Field(0.60, ge=0.50, le=0.95)
+    min_win_prob: float = Field(0.60, ge=0.15, le=0.95)
     min_net_edge: float = Field(0.025, ge=-0.10, le=0.30)
     is_live: bool = False
+    ev_first_mode: Optional[bool] = None
 
 
 class SportsbookEvalRequest(BaseModel):
@@ -220,7 +224,7 @@ class LineOverrideRequest(BaseModel):
     reset: bool = False
     fee_per_contract: Optional[float] = Field(None, ge=0.0, le=0.10)
     bankroll: Optional[float] = Field(None, gt=0.0)
-    min_win_prob: Optional[float] = Field(None, ge=0.50, le=0.95)
+    min_win_prob: Optional[float] = Field(None, ge=0.15, le=0.95)
     min_net_edge: Optional[float] = Field(None, ge=-0.20, le=0.30)
     live_props: bool = True
 
@@ -246,6 +250,8 @@ class CreateTradeRequest(BaseModel):
     is_bonus_bet: bool = False
     strategy_tag: str = "EV"
     group_id: Optional[str] = None
+    entry_anchor_prob: Optional[float] = Field(None, gt=0.0, lt=1.0)
+    event_id: Optional[str] = None
 
     _check_odds = field_validator("odds_american")(_validate_american_odds)
 
@@ -265,10 +271,14 @@ class UpdateTradeRequest(BaseModel):
     exit_fee_per_contract: float = Field(0.0, ge=0.0, le=0.10)
     closing_price: Optional[float] = Field(None, ge=0.01, le=0.99)
     closing_odds_american: Optional[int] = None
+    closing_opp_odds_american: Optional[int] = None
+    closing_sharp_prob: Optional[float] = Field(None, ge=0.01, le=0.99)
     cashout_amount: Optional[float] = Field(None, ge=0.0)
     notes: Optional[str] = None
 
-    _check_odds = field_validator("closing_odds_american")(_validate_american_odds)
+    _check_odds = field_validator("closing_odds_american", "closing_opp_odds_american")(
+        _validate_american_odds
+    )
 
 
 class ParlayLegPayload(BaseModel):
@@ -466,12 +476,16 @@ def get_config() -> dict[str, Any]:
         "min_arb_roi": s.min_arb_roi,
         "min_sb_ev_edge": s.min_sb_ev_edge,
         "include_dkex_cross_arb": s.include_dkex_cross_arb,
+        "include_sharp_eu_books": s.include_sharp_eu_books,
+        "ev_first_mode": s.ev_first_mode,
+        "max_consensus_divergence": s.max_consensus_divergence,
         "odds_api_connected": bool(s.the_odds_api_keys),
         "odds_api_key_masked": ", ".join(masked_keys),
         "odds_api_keys_masked": masked_keys,
         "odds_api_keys_count": len(s.the_odds_api_keys),
         "sharp_events_cached": len(nfl_cached or []) + len(nba_cached or []),
         "odds_quota": hub.odds.get_quota_status(),
+        "odds_history_stats": hub.db.get_odds_history_stats(),
         "line_overrides_count": len(hub.db.get_line_overrides()),
         "auth_enabled": bool(s.app_passcode),
     }
@@ -510,6 +524,12 @@ def save_config(req: ConfigUpdateRequest) -> dict[str, Any]:
         updates["MIN_SB_EV_EDGE"] = f"{req.min_sb_ev_edge:.4f}"
     if req.include_dkex_cross_arb is not None:
         updates["INCLUDE_DKEX_CROSS_ARB"] = "true" if req.include_dkex_cross_arb else "false"
+    if req.include_sharp_eu_books is not None:
+        updates["INCLUDE_SHARP_EU_BOOKS"] = "true" if req.include_sharp_eu_books else "false"
+    if req.ev_first_mode is not None:
+        updates["EV_FIRST_MODE"] = "true" if req.ev_first_mode else "false"
+    if req.max_consensus_divergence is not None:
+        updates["MAX_CONSENSUS_DIVERGENCE"] = f"{req.max_consensus_divergence:.3f}"
 
     keys_modified = (
         req.the_odds_api_key is not None
@@ -549,7 +569,7 @@ def get_picks(
     market: str = Query("all"),
     mode: str = Query("all"),
     date: Optional[str] = Query(None),
-    min_prob: Optional[float] = Query(None, ge=0.50, le=0.95),
+    min_prob: Optional[float] = Query(None, ge=0.15, le=0.95),
     min_edge: Optional[float] = Query(None, ge=-0.20, le=0.30),
     fee: Optional[float] = Query(None, ge=0.0, le=0.10),
     bankroll: Optional[float] = Query(None, gt=0.0),
@@ -745,6 +765,7 @@ def evaluate_contract_endpoint(req: ContractEvalRequest) -> dict[str, Any]:
         min_win_prob=req.min_win_prob,
         min_net_edge=req.min_net_edge,
         is_live=req.is_live,
+        ev_first_mode=req.ev_first_mode,
     )
 
 
@@ -889,6 +910,7 @@ def run_backtest_endpoint(
         sport=sport,
         fee_per_contract=fee,
         save_artifact=save_artifact,
+        ev_first_mode=get_settings().ev_first_mode,
     )
 
 
@@ -926,8 +948,48 @@ def list_ledger(
             dk_bankroll=hub.settings.dk_bankroll,
             fd_bankroll=hub.settings.fd_bankroll,
         ),
+        "predictions_clv": hub.db.predictions_clv_summary(),
         "trades": enriched,
         "guidance_error": guidance_error,
+    }
+
+
+@app.get("/api/clv/summary")
+def clv_summary_endpoint(
+    sport: str = Query("all"),
+    bankroll: Optional[float] = Query(None, gt=0.0),
+) -> dict[str, Any]:
+    """Return normalized CLV significance, sample-size adequacy, and odds-history archiving telemetry."""
+    hub = _get_hub()
+    bk = bankroll if bankroll is not None else hub.settings.bankroll
+    return {
+        "ledger": hub.db.ledger_summary(
+            starting_bankroll=bk,
+            dk_bankroll=hub.settings.dk_bankroll,
+            fd_bankroll=hub.settings.fd_bankroll,
+        ),
+        "predictions_clv": hub.db.predictions_clv_summary(sport=sport),
+        "odds_history": hub.db.get_odds_history_stats(),
+    }
+
+
+@app.post("/api/clv/capture")
+def capture_clv_endpoint(
+    sport: str = Query("all"),
+    date: Optional[str] = Query(None),
+    window_minutes: float = Query(20.0, ge=0.0, le=180.0),
+) -> dict[str, Any]:
+    """Stamp latest pre-start normalized sharp closing lines onto matching predictions and trades."""
+    clean_date = _parse_date_param(date)
+    hub = _get_hub()
+    captured = hub.capture_closing_lines(
+        sport=sport,
+        target_date=clean_date,
+        window_minutes=window_minutes,
+    )
+    return {
+        "captured": captured,
+        "predictions_clv": hub.db.predictions_clv_summary(sport=sport),
     }
 
 
@@ -952,6 +1014,8 @@ def _trade_req_to_kwargs(req: CreateTradeRequest, created_at: str) -> dict[str, 
         "is_bonus_bet": req.is_bonus_bet,
         "strategy_tag": req.strategy_tag,
         "group_id": req.group_id,
+        "entry_anchor_prob": req.entry_anchor_prob,
+        "event_id": req.event_id,
     }
 
 
@@ -997,6 +1061,8 @@ def update_ledger_trade(trade_id: int, req: UpdateTradeRequest) -> dict[str, Any
             exit_fee_per_contract=req.exit_fee_per_contract,
             closing_price=req.closing_price,
             closing_odds_american=req.closing_odds_american,
+            closing_opp_odds_american=req.closing_opp_odds_american,
+            closing_sharp_prob=req.closing_sharp_prob,
             cashout_amount=req.cashout_amount,
             notes=req.notes,
         )

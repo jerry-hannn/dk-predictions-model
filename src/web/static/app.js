@@ -621,9 +621,18 @@ function updateKPIs(ledgerSummary, picksList) {
 
     const subMeta = document.getElementById('ledger-sub-meta');
     if (ledgerSummary.avg_clv_cents !== null && ledgerSummary.avg_clv_cents !== undefined) {
-      const clvSign = ledgerSummary.avg_clv_cents >= 0 ? '+' : '';
+      const clvVal = ledgerSummary.avg_clv_net_cents != null
+        ? Number(ledgerSummary.avg_clv_net_cents)
+        : Number(ledgerSummary.avg_clv_cents);
+      const clvSign = clvVal >= 0 ? '+' : '';
       const unit = state.traditionalMode ? '%' : '¢';
-      subMeta.textContent = `Avg Closing Line Value: ${clvSign}${ledgerSummary.avg_clv_cents.toFixed(1)}${unit} · ${ledgerSummary.settled_trades_count} settled, ${openCnt} open.`;
+      const sigTxt = ledgerSummary.clv_t_stat != null
+        ? ` (t=${ledgerSummary.clv_t_stat.toFixed(2)}, n=${ledgerSummary.clv_sample_count})`
+        : '';
+      const sampleTxt = ledgerSummary.required_bets_1pct
+        ? ` · sample ${ledgerSummary.decided_trades_count ?? ledgerSummary.settled_trades_count}/${ledgerSummary.required_bets_1pct} (${ledgerSummary.sample_adequacy_pct ?? 0}%)`
+        : '';
+      subMeta.textContent = `Net CLV: ${clvSign}${clvVal.toFixed(1)}${unit}${sigTxt} · ${ledgerSummary.settled_trades_count} settled, ${openCnt} open${sampleTxt}.`;
     }
   }
 
@@ -738,6 +747,12 @@ async function loadServerConfig() {
 
       document.getElementById('setting-kelly').value = Number(cfg.kelly_fraction || 0.25).toFixed(2);
       document.getElementById('setting-max-bet').value = (Number(cfg.max_single_bet_pct || 0.04) * 100).toFixed(1);
+      const maxDivEl = document.getElementById('setting-max-divergence');
+      if (maxDivEl) maxDivEl.value = Math.round(Number(cfg.max_consensus_divergence ?? 0.10) * 100);
+      const evFirstEl = document.getElementById('setting-ev-first-mode');
+      if (evFirstEl) evFirstEl.checked = Boolean(cfg.ev_first_mode);
+      const sharpEuEl = document.getElementById('setting-sharp-eu-books');
+      if (sharpEuEl) sharpEuEl.checked = Boolean(cfg.include_sharp_eu_books);
     }
 
     // Only (re)seed the slate filters from server defaults on first load or after a mode switch,
@@ -905,12 +920,21 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   const dkBkRaw = document.getElementById('setting-dk-bankroll').value.trim();
   const fdBkRaw = document.getElementById('setting-fd-bankroll').value.trim();
 
+  const maxDivEl = document.getElementById('setting-max-divergence');
+  const evFirstEl = document.getElementById('setting-ev-first-mode');
+  const sharpEuEl = document.getElementById('setting-sharp-eu-books');
+  const evFirstOn = Boolean(evFirstEl && evFirstEl.checked);
+  const maxDivRaw = maxDivEl ? parseFloat(maxDivEl.value) : 10;
+
   const payload = {
     traditional_sportsbooks_enabled: isTrad,
     bankroll: getBankroll(),
     default_fee_dollars: getFee(),
     kelly_fraction: Math.min(1.0, Math.max(0.05, parseFloat(document.getElementById('setting-kelly').value) || 0.25)),
     max_single_bet_pct: Math.min(0.25, Math.max(0.01, (parseFloat(document.getElementById('setting-max-bet').value) || 4) / 100)),
+    max_consensus_divergence: Math.min(0.35, Math.max(0.0, (Number.isFinite(maxDivRaw) ? maxDivRaw : 10) / 100)),
+    ev_first_mode: evFirstOn,
+    include_sharp_eu_books: Boolean(sharpEuEl && sharpEuEl.checked),
     arb_stake_rounding: parseFloat(document.getElementById('setting-arb-rounding').value) || 0.0,
     min_arb_roi: Math.min(0.2, Math.max(0, (parseFloat(document.getElementById('setting-min-arb-roi').value) || 0.5) / 100)),
     include_dkex_cross_arb: document.getElementById('setting-include-dkex-arb').checked,
@@ -920,7 +944,8 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
   if (isTrad) {
     payload.min_sb_ev_edge = parseFloat(document.getElementById('filter-min-edge').value) / 100;
   } else {
-    payload.min_win_prob = Math.max(0.50, parseFloat(document.getElementById('filter-min-prob').value) / 100);
+    const minProbFloor = evFirstOn ? 0.15 : 0.50;
+    payload.min_win_prob = Math.max(minProbFloor, parseFloat(document.getElementById('filter-min-prob').value) / 100);
     payload.min_net_edge = parseFloat(document.getElementById('filter-min-edge').value) / 100;
   }
   if (keyRaw.toUpperCase() === 'CLEAR') {
@@ -1377,6 +1402,25 @@ function formatSelectionLabelForSide(pick, side) {
   return pick.selection_label;
 }
 
+function renderActionPlanHtml(plan) {
+  if (!plan || !plan.how_to_bet) return '';
+  const isBet = String(plan.verdict || '').toUpperCase() === 'BET';
+  const cls = isBet ? 'action-plan is-bet' : 'action-plan is-pass';
+  const betLabel = isBet ? 'How to Bet' : 'Action';
+  const tpLabel = isBet ? 'Take Profit' : 'If Filled';
+  const stopRow =
+    isBet && plan.stop_or_avoid
+      ? `<div class="action-row"><span class="action-tag">Walk Away</span><span class="action-copy">${escapeHtml(plan.stop_or_avoid)}</span></div>`
+      : '';
+  return `
+    <div class="${cls}">
+      <div class="action-row"><span class="action-tag">${betLabel}</span><span class="action-copy"><strong>${escapeHtml(plan.how_to_bet)}</strong></span></div>
+      ${plan.take_profit ? `<div class="action-row"><span class="action-tag">${tpLabel}</span><span class="action-copy">${escapeHtml(plan.take_profit)}</span></div>` : ''}
+      ${stopRow}
+    </div>
+  `;
+}
+
 function buildPickCardInnerHtml(p, idx) {
   const isLive = p.game_state === 'LIVE';
   const edgeCls = p.net_edge >= 0 ? 'positive' : 'negative';
@@ -1443,6 +1487,7 @@ function buildPickCardInnerHtml(p, idx) {
       ? `Log (${qty}x)`
       : `Log ${escapeHtml(p.recommended_side)} · ${p.recommended_contracts ?? qty}x ($${toFixedSafe(p.recommended_outlay, 2)})`;
   const btnCls = p.confidence_tier === 'PASS' ? 'btn btn-secondary btn-sm log-trade-btn' : 'btn btn-primary btn-sm log-trade-btn';
+  const actionPlanHtml = renderActionPlanHtml(p.action_plan);
 
   return `
     <div class="pick-header">
@@ -1479,6 +1524,7 @@ function buildPickCardInnerHtml(p, idx) {
       </div>
     </div>
 
+    ${actionPlanHtml}
     ${primaryDriver}
     ${detailsHtml}
 
@@ -1683,7 +1729,7 @@ async function reevaluateSingleCard(idx) {
         contract_price: cents / 100,
         fee_per_contract: getFee(),
         bankroll: getBankroll(),
-        min_win_prob: Math.max(0.5, minProb),
+        min_win_prob: Math.max(0.15, minProb),
         min_net_edge: minEdge,
         is_live: pick.game_state === 'LIVE',
       }),
@@ -1873,6 +1919,7 @@ function buildSportsbookCardInnerHtml(p, idx) {
       </div>
     </div>
 
+    ${renderActionPlanHtml(p.action_plan)}
     ${primaryDriver}
     ${detailsHtml}
 
@@ -2562,6 +2609,7 @@ async function runCustomCalculator(e) {
     pillEl.className = tierPillClass(ev.confidence_tier);
 
     document.getElementById('calc-output-body').innerHTML = `
+      ${renderActionPlanHtml(ev.action_plan)}
       <div class="kv-row"><span>Side True Win Probability</span><strong>${pctSafe(ev.model_prob, 1)}%</strong></div>
       <div class="kv-row"><span>All-In Cost (Ask + Fee)</span><strong>${pctSafe(ev.all_in_cost, 2)}¢ (${ev.american_equivalent > 0 ? '+' : ''}${ev.american_equivalent})</strong></div>
       <div class="kv-row"><span>Break-Even Win Rate</span><strong>${pctSafe(ev.breakeven_prob, 2)}%</strong></div>
@@ -3305,12 +3353,35 @@ function renderBacktestData(data) {
         })
         .join('');
 
+      const split = info.split_protocol || null;
+      const holdout = info.holdout || null;
+      const holdoutHtml = holdout && holdout.oos_games > 0
+        ? `
+          <h4 class="sub-heading">Locked Holdout (${holdout.oos_games} final games · untouched)</h4>
+          <div class="kv-list">
+            <div class="kv-row"><span>Holdout Brier / Log-Loss</span><strong>${holdout.brier_score != null ? holdout.brier_score.toFixed(4) : '—'} / ${holdout.log_loss != null ? holdout.log_loss.toFixed(4) : '—'}</strong></div>
+            ${holdout.log_loss_skill_vs_market != null ? `<div class="kv-row"><span>Log-Loss Skill vs. Market</span><strong class="${holdout.log_loss_skill_vs_market >= 0 ? 'positive' : 'negative'}">${holdout.log_loss_skill_vs_market >= 0 ? '+' : ''}${holdout.log_loss_skill_vs_market.toFixed(4)}</strong></div>` : ''}
+            <div class="kv-row"><span>Holdout Trades / ROI</span><strong class="${(holdout.simulation?.roi_pct ?? 0) >= 0 ? 'positive' : 'negative'}">${holdout.simulation?.total_bets ?? 0} bets · ${(holdout.simulation?.roi_pct ?? 0) >= 0 ? '+' : ''}${((holdout.simulation?.roi_pct ?? 0) * 100).toFixed(1)}% ROI</strong></div>
+          </div>
+        `
+        : '';
+      const sampleMeta = sim.required_bets_1pct
+        ? `<div class="kv-row"><span>Sample Adequacy (1% sig.)</span><strong>${sim.total_bets} / ${sim.required_bets_1pct} (${sim.sample_adequacy_pct ?? 0}%)</strong></div>`
+        : '';
+      const warnHtml = info.backtest_warning
+        ? `<p class="field-hint" style="margin:0.5rem 0 0;color:var(--warning, #d97706);">${escapeHtml(info.backtest_warning)}</p>`
+        : '';
+      const splitBadge = split
+        ? `${info.oos_games} OOS (${split.validation_games} val / ${split.holdout_games} holdout)`
+        : `${info.oos_games} OOS games`;
+
       return `
         <div class="surface-panel">
           <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.25rem 0.5rem;">
             <h3 class="panel-heading">${escapeHtml(lg.toUpperCase())} Walk-Forward</h3>
-            <span class="mono" style="font-size:0.75rem;color:var(--text-muted);">${info.oos_games} OOS games</span>
+            <span class="mono" style="font-size:0.75rem;color:var(--text-muted);">${escapeHtml(splitBadge)}</span>
           </div>
+          ${warnHtml}
 
           <div class="cal-metrics">
             <div class="stat-col"><span>Brier Score</span><strong>${info.brier_score.toFixed(4)}</strong></div>
@@ -3322,7 +3393,9 @@ function renderBacktestData(data) {
           </div>
 
           <h4 class="sub-heading">Conviction Tier Breakdown</h4>
-          <div class="kv-list">${tiersHtml}</div>
+          <div class="kv-list">${tiersHtml}${sampleMeta}</div>
+
+          ${holdoutHtml}
 
           <h4 class="sub-heading">Calibration Reliability (Pred → Actual)</h4>
           <div>${binsHtml}</div>
@@ -4159,11 +4232,17 @@ function renderParlayEvaluationResult(ev) {
         ? `<div class="kv-row"><span>Parlay Tax Legs (-EV)</span><strong class="warning-text">${ev.parlay_tax_legs_count} of ${ev.num_legs} legs</strong></div>`
         : '';
 
+    const marginRow =
+      ev.compounded_margin_pct != null
+        ? `<div class="kv-row"><span>Compounded Book Margin</span><strong class="${ev.compounded_margin_pct > 0.12 ? 'warning-text' : ''}">${pctSafe(ev.compounded_margin_pct, 1)}%</strong></div>`
+        : '';
+
     outBody.innerHTML = `
       <div class="kv-row"><span>Combined Odds (${venueDisplayName(ev.book)})</span><strong>${formatAmerican(ev.effective_american_odds)} (${toFixedSafe(ev.effective_decimal_odds, 2)}x)</strong></div>
       ${boostRow}
       <div class="kv-row"><span>Joint True Win Probability</span><span>${corrTxt}</span></div>
       <div class="kv-row"><span>Fair Parlay Odds vs. Implied</span><strong>${formatAmerican(ev.fair_american_odds)} vs. ${pctSafe(ev.implied_prob, 1)}%</strong></div>
+      ${marginRow}
       <div class="kv-row"><span>${ev.is_bonus_bet ? 'Expected Bonus Retention' : 'Expected Parlay ROI (EV)'}</span><strong class="${evCls}">${evSign}${pctSafe(ev.ev_pct, 2)}% (${ev.ev_dollars >= 0 ? '+' : '-'}$${toFixedSafe(Math.abs(ev.ev_dollars), 2)})</strong></div>
       ${shopRow}
       ${taxRow}
@@ -4177,10 +4256,15 @@ function renderParlayEvaluationResult(ev) {
       ev.parlay_tax_legs_count > 0
         ? `<div class="kv-row"><span>Negative-Edge Legs</span><strong class="warning-text">${ev.parlay_tax_legs_count} of ${ev.num_legs} legs</strong></div>`
         : '';
+    const marginRow =
+      ev.compounded_margin_pct != null
+        ? `<div class="kv-row"><span>Compounded Combo Margin</span><strong class="${ev.compounded_margin_pct > 0.12 ? 'warning-text' : ''}">${pctSafe(ev.compounded_margin_pct, 1)}%</strong></div>`
+        : '';
 
     outBody.innerHTML = `
       <div class="kv-row"><span>Combo Ask / All-In Cost</span><strong>${pctSafe(ev.combo_ask_price, 1)}¢ → ${pctSafe(ev.all_in_cost, 2)}¢ (${formatAmerican(ev.american_equivalent)})</strong></div>
       <div class="kv-row"><span>Exchange Fee Drag</span><strong>${pctSafe(ev.fee_drag, 2)}¢ / $1 contract</strong></div>
+      ${marginRow}
       <div class="kv-row"><span>Joint True Win Probability</span><span>${corrTxt}</span></div>
       <div class="kv-row"><span>Break-Even vs. Fair Odds</span><strong>${pctSafe(ev.breakeven_prob, 1)}% (${formatAmerican(ev.fair_american_odds)})</strong></div>
       <div class="kv-row"><span>Post-Fee Net Edge / ROI</span><strong class="${edgeCls}">${edgeSign}${pctSafe(ev.net_edge, 2)}% (${ev.roi_pct >= 0 ? '+' : ''}${pctSafe(ev.roi_pct, 1)}% ROI)</strong></div>

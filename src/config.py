@@ -141,6 +141,9 @@ class Settings:
     min_arb_roi: float = 0.005
     min_sb_ev_edge: float = 0.02
     include_dkex_cross_arb: bool = True
+    include_sharp_eu_books: bool = False
+    ev_first_mode: bool = False
+    max_consensus_divergence: float = 0.10
     the_odds_api_key: str = ""
     the_odds_api_keys: tuple[str, ...] = ()
     app_passcode: str = ""
@@ -227,6 +230,13 @@ class Settings:
             min_sb_ev_edge=_parse_float(_lookup("MIN_SB_EV_EDGE", "0.02"), 0.02),
             include_dkex_cross_arb=_parse_bool(
                 _lookup("INCLUDE_DKEX_CROSS_ARB", "true"), True
+            ),
+            include_sharp_eu_books=_parse_bool(
+                _lookup("INCLUDE_SHARP_EU_BOOKS", "false"), False
+            ),
+            ev_first_mode=_parse_bool(_lookup("EV_FIRST_MODE", "false"), False),
+            max_consensus_divergence=_parse_float(
+                _lookup("MAX_CONSENSUS_DIVERGENCE", "0.10"), 0.10
             ),
             the_odds_api_key=odds_keys[0] if odds_keys else "",
             the_odds_api_keys=odds_keys,

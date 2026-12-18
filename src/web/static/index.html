@@ -955,6 +955,18 @@
           <label for="setting-max-bet">Max Single Bet (%)</label>
           <input id="setting-max-bet" type="number" inputmode="decimal" min="1" max="25" step="0.5" value="4.0" required>
         </div>
+
+        <div class="field">
+          <label for="setting-max-divergence">Max Consensus Divergence (%)</label>
+          <input id="setting-max-divergence" type="number" inputmode="decimal" min="0" max="35" step="1" value="10" title="Pause plays where model disagrees with sharp market by more than this percentage (0 disables).">
+        </div>
+
+        <div class="field setting-checkbox-field" id="setting-ev-first-wrap">
+          <label for="setting-ev-first-mode" class="toggle-check" title="Score DKeX contracts by fee-adjusted ROI and edge instead of requiring 60%+ win rate (enables +EV underdogs / 15¢–59¢ contracts).">
+            <input id="setting-ev-first-mode" type="checkbox">
+            <span>EV-first mode (allow +EV underdogs)</span>
+          </label>
+        </div>
       </div>
 
       <!-- Traditional Sportsbooks Per-Book Allocation & Arb Settings -->
@@ -987,6 +999,10 @@
         <label for="setting-odds-key">The Odds API Keys (Optional · Multiple Supported)</label>
         <div id="setting-odds-keys-list" class="odds-keys-list" hidden></div>
         <textarea id="setting-odds-key" rows="2" autocomplete="off" spellcheck="false" placeholder="Add key(s) — one per line or comma-separated (leave blank to keep existing; CLEAR to remove all)"></textarea>
+        <label for="setting-sharp-eu-books" class="toggle-check" style="margin-top: 0.35rem;">
+          <input id="setting-sharp-eu-books" type="checkbox">
+          <span>Include EU sharp books (Pinnacle, Betfair Exchange · 2× API credits)</span>
+        </label>
         <span id="setting-odds-hint" class="field-hint">Zero-key mode uses public ESPN &amp; DraftKings feeds automatically.</span>
       </div>
 

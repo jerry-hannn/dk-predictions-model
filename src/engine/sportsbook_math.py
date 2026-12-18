@@ -151,6 +151,11 @@ class SportsbookEvaluation:
     potential_profit: float
     confidence_score: int
     confidence_tier: Tier
+    consensus_divergence: float | None = None
+    divergence_blocked: bool = False
+    prob_sigma: float | None = None
+    edge_z_score: float | None = None
+    error_band_blocked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -173,6 +178,10 @@ def evaluate_sportsbook_side(
     injury_clarity: float = 1.0,
     profit_boost_pct: float = 0.0,
     max_neg_clv: float = 0.010,
+    max_consensus_divergence: float | None = None,
+    devig_uncertainty: float = 0.0,
+    model_error_sigma: float | None = None,
+    error_band_z: float = 1.0,
 ) -> SportsbookEvaluation:
     """Evaluate a traditional American-odds sportsbook wager with fractional Kelly staking."""
     am_raw = int(round(float(american_odds)))
@@ -185,20 +194,30 @@ def evaluate_sportsbook_side(
     imp_p = round(1.0 / dec, 4)
 
     p_true = round(clamp_prob(side_true_prob), 4)
-    p_cons = round(
-        shrink_probability(p_true, anchor_prob=anchor_prob, uncertainty=uncertainty), 4
+    devig_pad = max(0.0, min(0.05, float(devig_uncertainty)))
+    sigma_p = (
+        round(max(0.005, min(0.15, float(model_error_sigma))), 4)
+        if model_error_sigma is not None and float(model_error_sigma) > 0.0
+        else None
     )
+    shrunk_p = shrink_probability(p_true, anchor_prob=anchor_prob, uncertainty=uncertainty) - devig_pad
+    if sigma_p is not None:
+        shrunk_p = min(shrunk_p, p_true - 0.5 * sigma_p - devig_pad)
+    p_cons = round(clamp_prob(shrunk_p), 4)
 
     ev_pct = round(p_true * dec - 1.0, 4)
     prob_edge = round(p_true - imp_p, 4)
+    edge_z = round(prob_edge / sigma_p, 2) if sigma_p is not None else None
     fair_am = prob_to_american_odds(p_true)
 
     # Worst decimal odds that still clear min_ev_edge: p_true * d_min - 1 = min_ev_edge
     d_min = max(1.02, (1.0 + max(0.0, min_ev_edge)) / max(0.02, p_true))
     max_acc_am = decimal_to_american(d_min)
 
+    consensus_div: float | None = None
     if anchor_prob is not None:
-        gap = abs(p_true - anchor_prob)
+        consensus_div = round(p_true - float(anchor_prob), 4)
+        gap = abs(consensus_div)
         agreement = max(0.25, 1.0 - max(0.0, gap - 0.05) * 3.2)
     else:
         agreement = 0.75
@@ -216,6 +235,32 @@ def evaluate_sportsbook_side(
         min_win_prob=min_win_prob,
         min_prob_edge=eff_min_prob_edge,
     )
+
+    # Empirical model-error band gate (unboosted bets): pass when probability edge is inside sigma_p
+    error_band_blocked = False
+    if (
+        sigma_p is not None
+        and boost <= 0.0
+        and error_band_z > 0.0
+        and prob_edge < (error_band_z * sigma_p)
+    ):
+        error_band_blocked = True
+        conf_score = min(conf_score, 57)
+        conf_tier = "PASS"
+
+    # Consensus-divergence circuit breaker (unboosted bets): extreme disagreement vs sharp consensus
+    # indicates likely missing injury/lineup news rather than genuine model alpha.
+    divergence_blocked = False
+    if (
+        consensus_div is not None
+        and boost <= 0.0
+        and max_consensus_divergence is not None
+        and max_consensus_divergence > 0.0
+        and abs(consensus_div) > max_consensus_divergence
+    ):
+        divergence_blocked = True
+        conf_score = min(conf_score, 54)
+        conf_tier = "PASS"
 
     # Sharp-alignment CLV guard: avoid firing unboosted bets at prices materially worse than sharp consensus
     if (
@@ -264,6 +309,11 @@ def evaluate_sportsbook_side(
         potential_profit=pot_profit,
         confidence_score=conf_score,
         confidence_tier=conf_tier,
+        consensus_divergence=consensus_div,
+        divergence_blocked=divergence_blocked,
+        prob_sigma=sigma_p,
+        edge_z_score=edge_z,
+        error_band_blocked=error_band_blocked,
     )
 
 
@@ -776,3 +826,96 @@ def evaluate_steam_lag(
         sharp_source=sharp_source,
         summary=summary,
     )
+
+
+def build_sportsbook_action_plan(pick: dict[str, Any]) -> dict[str, Any]:
+    """
+    Build a concise, plain-English betting, walk-away, and live hedge/take-profit
+    playbook for a traditional sportsbook (DraftKings / FanDuel) wager.
+    """
+    book_u = str(pick.get("book") or "DRAFTKINGS").upper()
+    book_name = "FanDuel" if book_u == "FANDUEL" else "DraftKings"
+    am_odds = int(round(float(pick.get("effective_american_odds") or pick.get("american_odds") or -110)))
+    max_am = int(round(float(pick.get("max_acceptable_odds") or am_odds)))
+    fair_am = int(round(float(pick.get("fair_american_odds") or am_odds)))
+    dec = float(pick.get("decimal_odds") or american_to_decimal(am_odds))
+    stake = float(pick.get("recommended_stake") or 0.0)
+    pot_profit = float(pick.get("potential_profit") or round(stake * max(0.0, dec - 1.0), 2))
+    tier = str(pick.get("confidence_tier") or "PASS").upper()
+    div_blocked = bool(pick.get("divergence_blocked"))
+    err_blocked = bool(pick.get("error_band_blocked"))
+    sigma_p = pick.get("prob_sigma")
+    cons_div = pick.get("consensus_divergence")
+
+    odds_str = format_american(am_odds)
+    max_str = format_american(max_am)
+    fair_str = format_american(fair_am)
+
+    # Live hedge math (always better than the sportsbook's 6-12% vig Cash Out button):
+    # Break-even opposing decimal odds: d_be = d / (d - 1)
+    net_mult = max(0.05, dec - 1.0)
+    d_be = dec / net_mult
+    be_hedge_am = decimal_to_american(d_be)
+    be_hedge_str = format_american(be_hedge_am)
+
+    # Target locked guaranteed ROI on original stake: min(25%, 35% of max profit)
+    target_roi = round(min(0.25, 0.35 * net_mult), 4)
+    denom = max(0.03, net_mult - target_roi)
+    d_lock = dec / denom
+    lock_hedge_am = decimal_to_american(d_lock)
+    lock_hedge_str = format_american(lock_hedge_am)
+
+    ref_stake = stake if stake > 0 else 25.0
+    hedge_stake = round(ref_stake * denom, 2)
+    locked_profit = round(ref_stake * target_roi, 2)
+
+    is_bet = tier != "PASS" and stake > 0
+    if is_bet:
+        verdict = "BET"
+        how_to_bet = (
+            f"Bet ${stake:.2f} on {book_name} at {odds_str} "
+            f"(walk away worse than {max_str} · wins +${pot_profit:.2f})."
+        )
+        take_profit = (
+            f"Hold to settlement (skip book Cash Out vig). To lock +${locked_profit:.2f} "
+            f"(+{target_roi * 100:.0f}%) live, hedge ${hedge_stake:.2f} on the other side at "
+            f"{lock_hedge_str}+ (break-even hedge starts at {be_hedge_str}+)."
+        )
+        stop_or_avoid = (
+            f"Walk away if odds worsen past {max_str} or breaking starter news goes against this side."
+        )
+    else:
+        verdict = "PASS"
+        if div_blocked:
+            gap_pp = abs(float(cons_div or 0.0)) * 100.0
+            how_to_bet = (
+                f"WAIT / PASS — model disagrees with sharp consensus by {gap_pp:.1f}pp. "
+                f"Audit late injury or lineup news before betting."
+            )
+        elif err_blocked and sigma_p is not None:
+            how_to_bet = (
+                f"PASS at {odds_str} — edge is inside model uncertainty (±{float(sigma_p) * 100:.1f}pp). "
+                f"Only bet at {max_str} or better."
+            )
+        else:
+            how_to_bet = (
+                f"PASS at {odds_str} — only bet if {book_name} moves to {max_str} or better."
+            )
+        take_profit = (
+            f"If you catch {max_str}+, hold to settlement or hedge live when the opposing side hits {lock_hedge_str}+."
+        )
+        stop_or_avoid = f"Skip at {odds_str} — too much vig relative to fair value ({fair_str})."
+
+    return {
+        "verdict": verdict,
+        "how_to_bet": how_to_bet,
+        "take_profit": take_profit,
+        "stop_or_avoid": stop_or_avoid,
+        "max_acceptable_odds": max_am,
+        "breakeven_hedge_odds": be_hedge_am,
+        "profit_lock_hedge_odds": lock_hedge_am,
+        "profit_lock_hedge_stake": hedge_stake,
+        "profit_lock_dollars": locked_profit,
+        "profit_lock_roi_pct": round(target_roi * 100.0, 1),
+    }
+

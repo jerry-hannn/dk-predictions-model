@@ -1,142 +1,502 @@
 {
   "nfl": {
-    "oos_games": 282,
-    "brier_score": 0.2246,
-    "log_loss": 0.6388,
-    "raw_accuracy_60plus": 0.681,
+    "oos_games": 330,
+    "brier_score": 0.2238,
+    "log_loss": 0.6365,
+    "market_brier_score": 0.2117,
+    "market_log_loss": 0.6096,
+    "brier_skill_vs_market": -0.01208,
+    "log_loss_skill_vs_market": -0.02687,
+    "raw_accuracy_60plus": 0.6684,
     "calibration_bins": [
       {
         "bin_label": "50%-57%",
-        "count": 94,
-        "predicted_prob": 0.539,
-        "actual_win_rate": 0.5213
+        "count": 114,
+        "predicted_prob": 0.5415,
+        "actual_win_rate": 0.5088
       },
       {
         "bin_label": "57%-66%",
-        "count": 92,
-        "predicted_prob": 0.6196,
-        "actual_win_rate": 0.5978
+        "count": 94,
+        "predicted_prob": 0.6182,
+        "actual_win_rate": 0.5851
       },
       {
         "bin_label": "66%-74%",
-        "count": 63,
-        "predicted_prob": 0.701,
-        "actual_win_rate": 0.7143
+        "count": 76,
+        "predicted_prob": 0.6996,
+        "actual_win_rate": 0.6842
       },
       {
         "bin_label": "74%-82%",
-        "count": 25,
-        "predicted_prob": 0.7686,
-        "actual_win_rate": 0.76
+        "count": 35,
+        "predicted_prob": 0.7751,
+        "actual_win_rate": 0.8
       },
       {
         "bin_label": "82%-90%",
-        "count": 8,
-        "predicted_prob": 0.8565,
-        "actual_win_rate": 1.0
+        "count": 11,
+        "predicted_prob": 0.8611,
+        "actual_win_rate": 0.9091
       }
     ],
     "simulation": {
-      "total_bets": 38,
-      "wins": 22,
-      "hit_rate": 0.5789,
-      "total_outlay": 1248.92,
-      "net_pnl": -55.92,
-      "roi_pct": -0.0448,
-      "ending_bankroll": 944.08,
-      "max_drawdown_pct": 0.1682,
+      "total_bets": 13,
+      "wins": 10,
+      "hit_rate": 0.7692,
+      "total_outlay": 400.74,
+      "net_pnl": 63.26,
+      "roi_pct": 0.1579,
+      "ending_bankroll": 1063.26,
+      "max_drawdown_pct": 0.0468,
+      "avg_clv_prob_shift": -0.0176,
+      "pnl_t_stat": 0.55,
+      "pnl_p_value": 0.2906,
+      "required_bets_1pct": 91,
+      "sample_adequacy_pct": 14.3,
       "by_tier": {
         "A+": {
-          "bets": 15,
+          "bets": 9,
           "wins": 9,
-          "win_rate": 0.6,
-          "roi_pct": -0.12,
-          "net_pnl": -69.52
+          "win_rate": 1.0,
+          "roi_pct": 0.3806,
+          "net_pnl": 117.98
         },
         "A": {
-          "bets": 9,
-          "wins": 4,
-          "win_rate": 0.4444,
-          "roi_pct": -0.3202,
-          "net_pnl": -98.93
+          "bets": 4,
+          "wins": 1,
+          "win_rate": 0.25,
+          "roi_pct": -0.6032,
+          "net_pnl": -54.72
         },
         "B": {
-          "bets": 14,
-          "wins": 9,
-          "win_rate": 0.6429,
-          "roi_pct": 0.3122,
-          "net_pnl": 112.53
+          "bets": 0,
+          "wins": 0,
+          "win_rate": null,
+          "roi_pct": 0.0,
+          "net_pnl": 0.0
+        }
+      }
+    },
+    "split_protocol": {
+      "train_games": 402,
+      "validation_games": 183,
+      "holdout_games": 147,
+      "train_frac": 0.55,
+      "validation_frac": 0.25,
+      "holdout_frac": 0.2
+    },
+    "market_price_source": "REAL_CLOSING_LINES",
+    "real_closing_lines_matched": 330,
+    "backtest_warning": null,
+    "validation": {
+      "oos_games": 183,
+      "brier_score": 0.2299,
+      "log_loss": 0.6498,
+      "market_brier_score": 0.2134,
+      "market_log_loss": 0.611,
+      "brier_skill_vs_market": -0.01644,
+      "log_loss_skill_vs_market": -0.03876,
+      "raw_accuracy_60plus": 0.6731,
+      "calibration_bins": [
+        {
+          "bin_label": "50%-57%",
+          "count": 66,
+          "predicted_prob": 0.542,
+          "actual_win_rate": 0.4545
+        },
+        {
+          "bin_label": "57%-66%",
+          "count": 52,
+          "predicted_prob": 0.6172,
+          "actual_win_rate": 0.6154
+        },
+        {
+          "bin_label": "66%-74%",
+          "count": 38,
+          "predicted_prob": 0.7012,
+          "actual_win_rate": 0.6842
+        },
+        {
+          "bin_label": "74%-82%",
+          "count": 20,
+          "predicted_prob": 0.7757,
+          "actual_win_rate": 0.7
+        },
+        {
+          "bin_label": "82%-90%",
+          "count": 7,
+          "predicted_prob": 0.8675,
+          "actual_win_rate": 0.8571
+        }
+      ],
+      "simulation": {
+        "total_bets": 4,
+        "wins": 3,
+        "hit_rate": 0.75,
+        "total_outlay": 140.21,
+        "net_pnl": 8.79,
+        "roi_pct": 0.0627,
+        "ending_bankroll": 1008.79,
+        "max_drawdown_pct": 0.024,
+        "avg_clv_prob_shift": -0.0166,
+        "pnl_t_stat": -0.09,
+        "pnl_p_value": 0.5357,
+        "required_bets_1pct": 1091,
+        "sample_adequacy_pct": 0.4,
+        "by_tier": {
+          "A+": {
+            "bets": 3,
+            "wins": 3,
+            "win_rate": 1.0,
+            "roi_pct": 0.291,
+            "net_pnl": 33.59
+          },
+          "A": {
+            "bets": 1,
+            "wins": 0,
+            "win_rate": 0.0,
+            "roi_pct": -1.0,
+            "net_pnl": -24.8
+          },
+          "B": {
+            "bets": 0,
+            "wins": 0,
+            "win_rate": null,
+            "roi_pct": 0.0,
+            "net_pnl": 0.0
+          }
+        }
+      }
+    },
+    "holdout": {
+      "oos_games": 147,
+      "brier_score": 0.2163,
+      "log_loss": 0.6199,
+      "market_brier_score": 0.2096,
+      "market_log_loss": 0.6078,
+      "brier_skill_vs_market": -0.00664,
+      "log_loss_skill_vs_market": -0.01206,
+      "raw_accuracy_60plus": 0.6629,
+      "calibration_bins": [
+        {
+          "bin_label": "50%-57%",
+          "count": 48,
+          "predicted_prob": 0.5408,
+          "actual_win_rate": 0.5833
+        },
+        {
+          "bin_label": "57%-66%",
+          "count": 42,
+          "predicted_prob": 0.6195,
+          "actual_win_rate": 0.5476
+        },
+        {
+          "bin_label": "66%-74%",
+          "count": 38,
+          "predicted_prob": 0.6981,
+          "actual_win_rate": 0.6842
+        },
+        {
+          "bin_label": "74%-82%",
+          "count": 15,
+          "predicted_prob": 0.7742,
+          "actual_win_rate": 0.9333
+        },
+        {
+          "bin_label": "82%-90%",
+          "count": 4,
+          "predicted_prob": 0.85,
+          "actual_win_rate": 1.0
+        }
+      ],
+      "simulation": {
+        "total_bets": 9,
+        "wins": 7,
+        "hit_rate": 0.7778,
+        "total_outlay": 256.57,
+        "net_pnl": 53.43,
+        "roi_pct": 0.2082,
+        "ending_bankroll": 1053.43,
+        "max_drawdown_pct": 0.023,
+        "avg_clv_prob_shift": -0.0181,
+        "pnl_t_stat": 0.7,
+        "pnl_p_value": 0.2435,
+        "required_bets_1pct": 57,
+        "sample_adequacy_pct": 15.8,
+        "by_tier": {
+          "A+": {
+            "bets": 6,
+            "wins": 6,
+            "win_rate": 1.0,
+            "roi_pct": 0.4329,
+            "net_pnl": 82.78
+          },
+          "A": {
+            "bets": 3,
+            "wins": 1,
+            "win_rate": 0.3333,
+            "roi_pct": -0.4491,
+            "net_pnl": -29.35
+          },
+          "B": {
+            "bets": 0,
+            "wins": 0,
+            "win_rate": null,
+            "roi_pct": 0.0,
+            "net_pnl": 0.0
+          }
         }
       }
     }
   },
   "nba": {
-    "oos_games": 557,
-    "brier_score": 0.1972,
-    "log_loss": 0.5807,
-    "raw_accuracy_60plus": 0.796,
+    "oos_games": 673,
+    "brier_score": 0.2008,
+    "log_loss": 0.5887,
+    "market_brier_score": 0.1957,
+    "market_log_loss": 0.5748,
+    "brier_skill_vs_market": -0.00519,
+    "log_loss_skill_vs_market": -0.01393,
+    "raw_accuracy_60plus": 0.7773,
     "calibration_bins": [
       {
         "bin_label": "50%-57%",
-        "count": 166,
-        "predicted_prob": 0.5407,
-        "actual_win_rate": 0.5241
+        "count": 201,
+        "predicted_prob": 0.5409,
+        "actual_win_rate": 0.5224
       },
       {
         "bin_label": "57%-66%",
-        "count": 149,
-        "predicted_prob": 0.6189,
-        "actual_win_rate": 0.6846
+        "count": 190,
+        "predicted_prob": 0.6195,
+        "actual_win_rate": 0.6895
       },
       {
         "bin_label": "66%-74%",
-        "count": 141,
-        "predicted_prob": 0.6997,
-        "actual_win_rate": 0.8085
+        "count": 159,
+        "predicted_prob": 0.7002,
+        "actual_win_rate": 0.7673
       },
       {
         "bin_label": "74%-82%",
-        "count": 80,
-        "predicted_prob": 0.7737,
-        "actual_win_rate": 0.8375
+        "count": 94,
+        "predicted_prob": 0.7744,
+        "actual_win_rate": 0.8511
       },
       {
         "bin_label": "82%-90%",
-        "count": 21,
-        "predicted_prob": 0.8488,
-        "actual_win_rate": 0.9048
+        "count": 29,
+        "predicted_prob": 0.8449,
+        "actual_win_rate": 0.8966
       }
     ],
     "simulation": {
-      "total_bets": 39,
-      "wins": 34,
-      "hit_rate": 0.8718,
-      "total_outlay": 1058.95,
-      "net_pnl": 364.05,
-      "roi_pct": 0.3438,
-      "ending_bankroll": 1364.05,
-      "max_drawdown_pct": 0.0321,
+      "total_bets": 2,
+      "wins": 0,
+      "hit_rate": 0.0,
+      "total_outlay": 40.9,
+      "net_pnl": -40.9,
+      "roi_pct": -1.0,
+      "ending_bankroll": 959.1,
+      "max_drawdown_pct": 0.0409,
+      "avg_clv_prob_shift": -0.0211,
+      "pnl_t_stat": null,
+      "pnl_p_value": null,
+      "required_bets_1pct": 4763,
+      "sample_adequacy_pct": 0.0,
       "by_tier": {
         "A+": {
-          "bets": 5,
-          "wins": 5,
-          "win_rate": 1.0,
-          "roi_pct": 0.378,
-          "net_pnl": 79.55
+          "bets": 1,
+          "wins": 0,
+          "win_rate": 0.0,
+          "roi_pct": -1.0,
+          "net_pnl": -27.02
         },
         "A": {
-          "bets": 10,
-          "wins": 9,
-          "win_rate": 0.9,
-          "roi_pct": 0.331,
-          "net_pnl": 110.16
+          "bets": 0,
+          "wins": 0,
+          "win_rate": null,
+          "roi_pct": 0.0,
+          "net_pnl": 0.0
         },
         "B": {
-          "bets": 24,
-          "wins": 20,
-          "win_rate": 0.8333,
-          "roi_pct": 0.3381,
-          "net_pnl": 174.34
+          "bets": 1,
+          "wins": 0,
+          "win_rate": 0.0,
+          "roi_pct": -1.0,
+          "net_pnl": -13.88
+        }
+      }
+    },
+    "split_protocol": {
+      "train_games": 821,
+      "validation_games": 374,
+      "holdout_games": 299,
+      "train_frac": 0.55,
+      "validation_frac": 0.25,
+      "holdout_frac": 0.2
+    },
+    "market_price_source": "PROXY_BASELINE_NO_REAL_NBA_LINES",
+    "real_closing_lines_matched": 0,
+    "backtest_warning": "nba_games.csv lacks historical sportsbook closing lines; NBA ROI is benchmarked against a zero-leakage NetRtg baseline until real closes accumulate in odds_history.",
+    "validation": {
+      "oos_games": 374,
+      "brier_score": 0.1913,
+      "log_loss": 0.5681,
+      "market_brier_score": 0.1808,
+      "market_log_loss": 0.5395,
+      "brier_skill_vs_market": -0.01054,
+      "log_loss_skill_vs_market": -0.0286,
+      "raw_accuracy_60plus": 0.8225,
+      "calibration_bins": [
+        {
+          "bin_label": "50%-57%",
+          "count": 118,
+          "predicted_prob": 0.5413,
+          "actual_win_rate": 0.5254
+        },
+        {
+          "bin_label": "57%-66%",
+          "count": 98,
+          "predicted_prob": 0.6199,
+          "actual_win_rate": 0.7245
+        },
+        {
+          "bin_label": "66%-74%",
+          "count": 89,
+          "predicted_prob": 0.7015,
+          "actual_win_rate": 0.8202
+        },
+        {
+          "bin_label": "74%-82%",
+          "count": 54,
+          "predicted_prob": 0.7723,
+          "actual_win_rate": 0.8704
+        },
+        {
+          "bin_label": "82%-90%",
+          "count": 15,
+          "predicted_prob": 0.8457,
+          "actual_win_rate": 0.9333
+        }
+      ],
+      "simulation": {
+        "total_bets": 1,
+        "wins": 0,
+        "hit_rate": 0.0,
+        "total_outlay": 27.02,
+        "net_pnl": -27.02,
+        "roi_pct": -1.0,
+        "ending_bankroll": 972.98,
+        "max_drawdown_pct": 0.027,
+        "avg_clv_prob_shift": -0.0183,
+        "pnl_t_stat": null,
+        "pnl_p_value": null,
+        "required_bets_1pct": 4763,
+        "sample_adequacy_pct": 0.0,
+        "by_tier": {
+          "A+": {
+            "bets": 1,
+            "wins": 0,
+            "win_rate": 0.0,
+            "roi_pct": -1.0,
+            "net_pnl": -27.02
+          },
+          "A": {
+            "bets": 0,
+            "wins": 0,
+            "win_rate": null,
+            "roi_pct": 0.0,
+            "net_pnl": 0.0
+          },
+          "B": {
+            "bets": 0,
+            "wins": 0,
+            "win_rate": null,
+            "roi_pct": 0.0,
+            "net_pnl": 0.0
+          }
+        }
+      }
+    },
+    "holdout": {
+      "oos_games": 299,
+      "brier_score": 0.2128,
+      "log_loss": 0.6145,
+      "market_brier_score": 0.2143,
+      "market_log_loss": 0.6189,
+      "brier_skill_vs_market": 0.0015,
+      "log_loss_skill_vs_market": 0.00443,
+      "raw_accuracy_60plus": 0.7225,
+      "calibration_bins": [
+        {
+          "bin_label": "50%-57%",
+          "count": 83,
+          "predicted_prob": 0.5403,
+          "actual_win_rate": 0.5181
+        },
+        {
+          "bin_label": "57%-66%",
+          "count": 92,
+          "predicted_prob": 0.619,
+          "actual_win_rate": 0.6522
+        },
+        {
+          "bin_label": "66%-74%",
+          "count": 70,
+          "predicted_prob": 0.6986,
+          "actual_win_rate": 0.7
+        },
+        {
+          "bin_label": "74%-82%",
+          "count": 40,
+          "predicted_prob": 0.7772,
+          "actual_win_rate": 0.825
+        },
+        {
+          "bin_label": "82%-90%",
+          "count": 14,
+          "predicted_prob": 0.844,
+          "actual_win_rate": 0.8571
+        }
+      ],
+      "simulation": {
+        "total_bets": 1,
+        "wins": 0,
+        "hit_rate": 0.0,
+        "total_outlay": 14.43,
+        "net_pnl": -14.43,
+        "roi_pct": -1.0,
+        "ending_bankroll": 985.57,
+        "max_drawdown_pct": 0.0144,
+        "avg_clv_prob_shift": -0.0238,
+        "pnl_t_stat": null,
+        "pnl_p_value": null,
+        "required_bets_1pct": 4763,
+        "sample_adequacy_pct": 0.0,
+        "by_tier": {
+          "A+": {
+            "bets": 0,
+            "wins": 0,
+            "win_rate": null,
+            "roi_pct": 0.0,
+            "net_pnl": 0.0
+          },
+          "A": {
+            "bets": 0,
+            "wins": 0,
+            "win_rate": null,
+            "roi_pct": 0.0,
+            "net_pnl": 0.0
+          },
+          "B": {
+            "bets": 1,
+            "wins": 0,
+            "win_rate": 0.0,
+            "roi_pct": -1.0,
+            "net_pnl": -14.43
+          }
         }
       }
     }

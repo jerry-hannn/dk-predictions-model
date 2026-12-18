@@ -41,6 +41,7 @@ class NBAGamePrediction:
     is_live: bool = False
     factors: list[ReasonFactor] | None = None
     live_summary: str = ""
+    prob_sigma: float = 0.018
 
 
 class NBAGameModel:
@@ -75,6 +76,7 @@ class NBAGameModel:
         self.win_clf: CalibratedClassifierCV | None = None
         self.margin_scale: float = 12.9
         self.total_scale: float = 15.2
+        self.calibration_se: float = 0.018
         self.league_ortg: float = 114.0
         self.latest_team_state: dict[str, dict[str, Any]] = {}
         self.star_scoring_share: dict[tuple[str, str], float] = {}
@@ -290,11 +292,26 @@ class NBAGameModel:
         self.is_fitted = True
 
         probs = self.win_clf.predict_proba(X)[:, 1]
+        margin_preds = self.margin_reg.predict(X)
+        dist_probs = 1.0 - student_t.cdf(0.0, df=12, loc=margin_preds, scale=self.margin_scale * 0.92)
+        ens_disagree = float(np.sqrt(np.mean((0.5 * (probs - dist_probs)) ** 2)))
+        fav_p = np.where(probs >= 0.5, probs, 1.0 - probs)
+        fav_y = np.where(probs >= 0.5, y_win, 1 - y_win)
+        bin_edges = np.linspace(0.50, 0.90, 5)
+        bin_sq_errs: list[float] = []
+        for i in range(len(bin_edges) - 1):
+            m = (fav_p >= bin_edges[i]) & (fav_p < bin_edges[i + 1] if i < len(bin_edges) - 2 else fav_p <= 1.0)
+            if int(np.sum(m)) >= 12:
+                bin_sq_errs.append(float(np.mean(fav_p[m]) - np.mean(fav_y[m])) ** 2)
+        rms_cal = float(np.sqrt(np.mean(bin_sq_errs))) if bin_sq_errs else 0.018
+        self.calibration_se = round(max(0.012, min(0.045, float(np.hypot(rms_cal, ens_disagree)))), 4)
+
         brier = float(np.mean((probs - y_win) ** 2))
         return {
             "n_games": float(len(completed)),
             "margin_std": round(self.margin_scale, 3),
             "total_std": round(self.total_scale, 3),
+            "calibration_se": self.calibration_se,
             "brier": round(brier, 4),
         }
 
@@ -622,6 +639,20 @@ class NBAGameModel:
                 )
             )
 
+        # Per-game empirical probability error sigma_p (calibration SE + ensemble disagreement + injury/live volatility)
+        base_cal_se = float(getattr(self, "calibration_se", 0.018))
+        ens_se = 0.5 * abs(clf_prob - dist_win)
+        inj_se = max(0.0, 1.0 - injury_clarity) * 0.05
+        live_se = 0.0
+        if is_live and live_state is not None:
+            live_pbp_check = live_state.get("live_win_prob")
+            pbp_gap = 0.5 * abs(float(live_pbp_check) - home_win_prob) if live_pbp_check is not None else 0.0
+            live_se = float(np.hypot(0.012, pbp_gap))
+        prob_sigma = round(
+            float(min(0.12, max(0.010, np.sqrt(base_cal_se**2 + ens_se**2 + inj_se**2 + live_se**2)))),
+            4,
+        )
+
         return NBAGamePrediction(
             home_team=h,
             away_team=a,
@@ -638,6 +669,7 @@ class NBAGameModel:
             is_live=is_live,
             factors=factors,
             live_summary=live_summary,
+            prob_sigma=prob_sigma,
         )
 
     def save(self, path: Path | None = None) -> Path:

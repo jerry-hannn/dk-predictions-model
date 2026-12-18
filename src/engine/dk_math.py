@@ -80,9 +80,30 @@ def compute_confidence_score(
     injury_clarity: float = 1.0,
     min_win_prob: float = 0.60,
     min_net_edge: float = 0.025,
+    ev_first_mode: bool = False,
+    roi_pct: float = 0.0,
 ) -> tuple[int, Tier]:
     """Compute a 0-100 composite confidence score and tier (A+, A, B, PASS)."""
-    # Score components:
+    if ev_first_mode:
+        # Price/EV-first mode: decouple hit-rate bias from valuation so mispriced underdogs
+        # and 15c-59c contracts qualify purely on fee-adjusted ROI, edge, and agreement.
+        roi_pts = max(0.0, min(48.0, (roi_pct / 0.12) * 48.0))
+        edge_pts = max(0.0, min(24.0, (net_edge / 0.060) * 24.0))
+        agree_pts = max(0.0, min(16.0, agreement_score * 16.0))
+        inj_pts = max(0.0, min(12.0, injury_clarity * 12.0))
+        score = max(0, min(100, int(round(roi_pts + edge_pts + agree_pts + inj_pts))))
+
+        eff_min_prob = min(min_win_prob, 0.15)
+        if win_prob < eff_min_prob or net_edge < min_net_edge or roi_pct < 0.03:
+            return min(score, 59), "PASS"
+
+        if score >= 76 and roi_pct >= 0.08 and net_edge >= 0.035:
+            return max(score, 85), "A+"
+        if score >= 66 and roi_pct >= 0.05 and net_edge >= 0.025:
+            return max(score, 72), "A"
+        return max(score, 60), "B"
+
+    # Standard mode (high-win-rate + edge filter):
     # 1. Win probability strength (0 - 45 pts): 50% -> 10, 60% -> 26, 70% -> 38, 80% -> 45
     prob_pts = max(0.0, min(45.0, (win_prob - 0.45) / 0.35 * 45.0))
     # 2. Fee-adjusted net edge (0 - 35 pts): 0% -> 0, 2.5% -> 16, 5% -> 28, 8%+ -> 35
@@ -125,6 +146,12 @@ class ContractEvaluation:
     american_equivalent: int
     confidence_score: int
     confidence_tier: Tier
+    consensus_divergence: float | None = None
+    divergence_blocked: bool = False
+    clv_guard_blocked: bool = False
+    prob_sigma: float | None = None
+    edge_z_score: float | None = None
+    error_band_blocked: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -144,6 +171,12 @@ def evaluate_single_side(
     anchor_prob: float | None = None,
     uncertainty: float = 0.12,
     injury_clarity: float = 1.0,
+    ev_first_mode: bool = False,
+    max_consensus_divergence: float | None = None,
+    max_neg_clv: float | None = None,
+    devig_uncertainty: float = 0.0,
+    model_error_sigma: float | None = None,
+    error_band_z: float = 1.0,
 ) -> ContractEvaluation:
     """Evaluate a specific YES or NO DraftKings Predictions binary event contract ($1 payout)."""
     price = round(max(0.01, min(0.99, float(contract_price))), 4)
@@ -151,26 +184,37 @@ def evaluate_single_side(
     all_in_cost = round(price + fee, 4)
     p_true = round(clamp_prob(side_true_prob), 4)
 
-    # Conservative probability shrunk toward anchor/50% for position sizing
-    p_cons = round(
-        shrink_probability(p_true, anchor_prob=anchor_prob, uncertainty=uncertainty), 4
+    # Conservative probability shrunk toward anchor/50%, cushioned for Shin/Power de-vig spread
+    # and empirical model probability error sigma_p when available.
+    devig_pad = max(0.0, min(0.05, float(devig_uncertainty)))
+    sigma_p = (
+        round(max(0.005, min(0.15, float(model_error_sigma))), 4)
+        if model_error_sigma is not None and float(model_error_sigma) > 0.0
+        else None
     )
+    shrunk_p = shrink_probability(p_true, anchor_prob=anchor_prob, uncertainty=uncertainty) - devig_pad
+    if sigma_p is not None:
+        shrunk_p = min(shrunk_p, p_true - 0.5 * sigma_p - devig_pad)
+    p_cons = round(clamp_prob(shrunk_p), 4)
 
     # On a $1.00 binary contract, break-even win probability equals total cost basis
     breakeven_prob = round(min(1.0, all_in_cost), 4)
     net_edge = round(p_true - all_in_cost, 4)
     ev_per_contract = round(p_true * 1.0 - all_in_cost, 4)
     roi_pct = round(ev_per_contract / all_in_cost, 4) if all_in_cost > 0 else 0.0
+    edge_z = round(net_edge / sigma_p, 2) if sigma_p is not None else None
 
     # Highest ask price where trade still clears min_net_edge + fee
     fair_max_entry = round(max(0.01, min(0.98, p_true - fee - min_net_edge)), 3)
     # Mid-game / pre-settlement target exit price where selling nets full fair EV after sell fee
     fair_exit = round(max(0.01, min(0.99, min(0.99, p_true + fee * 0.5))), 3)
 
-    # Agreement score between model and market anchor
+    # Agreement score & divergence diagnostic between model and market anchor
+    consensus_div: float | None = None
     if anchor_prob is not None:
-        gap = abs(p_true - anchor_prob)
-        # Sweet spot: moderate edge (2-9%), penalize extreme >18% divergence as potential stale news
+        consensus_div = round(p_true - float(anchor_prob), 4)
+        gap = abs(consensus_div)
+        # Sweet spot: moderate edge (2-8%), penalize extreme divergence as potential stale news
         agreement = max(0.25, 1.0 - max(0.0, gap - 0.05) * 3.5)
     else:
         agreement = 0.72
@@ -182,7 +226,46 @@ def evaluate_single_side(
         injury_clarity=injury_clarity,
         min_win_prob=min_win_prob,
         min_net_edge=min_net_edge,
+        ev_first_mode=ev_first_mode,
+        roi_pct=roi_pct,
     )
+
+    # Empirical model-error band gate (Section 03): pass when the fee-adjusted probability gap
+    # sits inside the model's own estimation error (net_edge < error_band_z * sigma_p).
+    error_band_blocked = False
+    if sigma_p is not None and error_band_z > 0.0 and net_edge < (error_band_z * sigma_p):
+        error_band_blocked = True
+        conf_score = min(conf_score, 57)
+        conf_tier = "PASS"
+
+    # Consensus-divergence circuit breaker: large raw disagreement vs. sharp market is a signal
+    # to audit missing lineup/injury info rather than size up.
+    divergence_blocked = False
+    if (
+        consensus_div is not None
+        and max_consensus_divergence is not None
+        and max_consensus_divergence > 0.0
+        and abs(consensus_div) > max_consensus_divergence
+    ):
+        divergence_blocked = True
+        conf_score = min(conf_score, 54)
+        conf_tier = "PASS"
+
+    # Sharp-alignment CLV guard: avoid paying meaningfully above the sharp reference's fair value
+    clv_guard_blocked = False
+    if (
+        anchor_prob is not None
+        and max_neg_clv is not None
+        and (float(anchor_prob) - all_in_cost) < -max_neg_clv
+    ):
+        clv_guard_blocked = True
+        conf_score = min(conf_score, 58)
+        conf_tier = "PASS"
+
+    # Conservative lower bound must also clear all-in cost (error-band gate)
+    if p_cons <= all_in_cost and conf_tier != "PASS":
+        conf_score = min(conf_score, 59)
+        conf_tier = "PASS"
 
     # Fractional Kelly position sizing using conservative probability:
     # Full Kelly on $1 binary contract costing C: f* = (p_cons - C) / (1 - C)
@@ -221,6 +304,12 @@ def evaluate_single_side(
         american_equivalent=prob_to_american_odds(price),
         confidence_score=conf_score,
         confidence_tier=conf_tier,
+        consensus_divergence=consensus_div,
+        divergence_blocked=divergence_blocked,
+        clv_guard_blocked=clv_guard_blocked,
+        prob_sigma=sigma_p,
+        edge_z_score=edge_z,
+        error_band_blocked=error_band_blocked,
     )
 
 
@@ -237,8 +326,15 @@ def evaluate_two_way_contract(
     min_win_prob: float = 0.60,
     min_net_edge: float = 0.025,
     yes_anchor_prob: float | None = None,
+    no_anchor_prob: float | None = None,
     uncertainty: float = 0.12,
     injury_clarity: float = 1.0,
+    ev_first_mode: bool = False,
+    max_consensus_divergence: float | None = None,
+    max_neg_clv: float | None = None,
+    devig_uncertainty: float = 0.0,
+    model_error_sigma: float | None = None,
+    error_band_z: float = 1.0,
 ) -> tuple[ContractEvaluation, ContractEvaluation, ContractEvaluation]:
     """
     Evaluate both YES and NO sides of a DraftKings Predictions event contract and return
@@ -268,9 +364,19 @@ def evaluate_two_way_contract(
         anchor_prob=yes_anchor_prob,
         uncertainty=uncertainty,
         injury_clarity=injury_clarity,
+        ev_first_mode=ev_first_mode,
+        max_consensus_divergence=max_consensus_divergence,
+        max_neg_clv=max_neg_clv,
+        devig_uncertainty=devig_uncertainty,
+        model_error_sigma=model_error_sigma,
+        error_band_z=error_band_z,
     )
 
-    no_anchor = (1.0 - yes_anchor_prob) if yes_anchor_prob is not None else None
+    no_anchor = (
+        no_anchor_prob
+        if no_anchor_prob is not None
+        else ((1.0 - yes_anchor_prob) if yes_anchor_prob is not None else None)
+    )
     no_eval = evaluate_single_side(
         side="NO",
         side_true_prob=p_no,
@@ -284,13 +390,28 @@ def evaluate_two_way_contract(
         anchor_prob=no_anchor,
         uncertainty=uncertainty,
         injury_clarity=injury_clarity,
+        ev_first_mode=ev_first_mode,
+        max_consensus_divergence=max_consensus_divergence,
+        max_neg_clv=max_neg_clv,
+        devig_uncertainty=devig_uncertainty,
+        model_error_sigma=model_error_sigma,
+        error_band_z=error_band_z,
     )
 
-    # Prefer a non-PASS side first; tie-break by confidence_score then net_edge
+    # Prefer a non-PASS side first; tie-break by confidence_score then ROI/net_edge
     if yes_eval.confidence_tier != "PASS" and no_eval.confidence_tier == "PASS":
         best = yes_eval
     elif no_eval.confidence_tier != "PASS" and yes_eval.confidence_tier == "PASS":
         best = no_eval
+    elif ev_first_mode:
+        if (yes_eval.roi_pct, yes_eval.net_edge, yes_eval.confidence_score) >= (
+            no_eval.roi_pct,
+            no_eval.net_edge,
+            no_eval.confidence_score,
+        ):
+            best = yes_eval
+        else:
+            best = no_eval
     elif (yes_eval.confidence_score, yes_eval.net_edge, yes_eval.model_prob) >= (
         no_eval.confidence_score,
         no_eval.net_edge,
@@ -301,3 +422,113 @@ def evaluate_two_way_contract(
         best = no_eval
 
     return best, yes_eval, no_eval
+
+
+def build_dkex_action_plan(pick: dict) -> dict:
+    """
+    Build a concise, plain-English execution & take-profit plan for a DraftKings
+    Predictions binary ($1.00) event contract.
+    """
+    side = str(pick.get("recommended_side") or pick.get("side") or "YES").upper()
+    ask = float(pick.get("contract_price") or 0.50)
+    fee = float(pick.get("fee_per_contract") if pick.get("fee_per_contract") is not None else 0.015)
+    all_in = float(pick.get("all_in_cost") or (ask + fee))
+    p_true = float(pick.get("model_prob") or 0.50)
+    max_entry = float(pick.get("fair_entry_max_price") or max(0.01, p_true - fee - 0.025))
+    fair_exit = float(pick.get("fair_midgame_exit_price") or min(0.99, p_true + fee * 0.5))
+    tier = str(pick.get("confidence_tier") or "PASS").upper()
+    qty = int(pick.get("recommended_contracts") or 0)
+    outlay = float(pick.get("recommended_outlay") or 0.0)
+    net_edge = float(pick.get("net_edge") or 0.0)
+    div_blocked = bool(pick.get("divergence_blocked"))
+    clv_blocked = bool(pick.get("clv_guard_blocked"))
+    err_blocked = bool(pick.get("error_band_blocked"))
+    sigma_p = pick.get("prob_sigma")
+    cons_div = pick.get("consensus_divergence")
+    corr_scale = pick.get("same_game_corr_scale")
+
+    ask_c = int(round(ask * 100.0))
+    max_c = int(round(max_entry * 100.0))
+
+    # Take-profit target 1: Early / pre-game fair-value lock-in (bid clears true prob + sell fee)
+    early_bid = round(min(0.97, max(fair_exit, p_true + fee, all_in + fee + 0.03)), 2)
+    early_net = round(max(0.0, early_bid - fee - all_in), 4)
+    early_roi = round((early_net / all_in) * 100.0, 1) if all_in > 0 else 0.0
+
+    # Take-profit target 2: Strong live lead lock-in (avoid late-game bad beats)
+    lead_bump = 0.14 if all_in < 0.76 else 0.07
+    live_lock_bid = round(min(0.95, max(early_bid + 0.04, all_in + fee + lead_bump)), 2)
+    live_lock_net = round(max(0.0, live_lock_bid - fee - all_in), 4)
+    live_lock_roi = round((live_lock_net / all_in) * 100.0, 1) if all_in > 0 else 0.0
+
+    settle_net_c = int(round(max(0.0, 1.0 - all_in) * 100.0))
+    early_c = int(round(early_bid * 100.0))
+    early_net_c = int(round(early_net * 100.0))
+    lock_c = int(round(live_lock_bid * 100.0))
+    lock_net_c = int(round(live_lock_net * 100.0))
+
+    is_bet = tier != "PASS" and qty > 0
+    if is_bet:
+        verdict = "BET"
+        corr_note = (
+            " (same-game trimmed)"
+            if corr_scale is not None and float(corr_scale) < 0.98
+            else ""
+        )
+        how_to_bet = (
+            f"Buy {qty}x {side} at {ask_c}¢ (limit ≤ {max_c}¢ · ${outlay:.2f} risk → "
+            f"${float(qty):.2f} settle){corr_note}."
+        )
+        if early_c < lock_c and lock_c <= 95:
+            take_profit = (
+                f"Sell early if bid hits {early_c}¢+ (+{early_net_c}¢/ct · +{early_roi:.0f}% locked), "
+                f"lock a live lead at {lock_c}¢+ (+{lock_net_c}¢/ct · +{live_lock_roi:.0f}%), "
+                f"or hold to $1.00 (+{settle_net_c}¢/ct)."
+            )
+        else:
+            take_profit = (
+                f"Sell if bid reaches {early_c}¢+ (+{early_net_c}¢/ct · +{early_roi:.0f}% locked), "
+                f"or hold to $1.00 settlement (+{settle_net_c}¢/ct)."
+            )
+        stop_or_avoid = (
+            f"Walk away above {max_c}¢. Don't panic-sell normal game swings — "
+            f"only exit early for a loss if breaking injury/news drops true win% below the live bid."
+        )
+    else:
+        verdict = "PASS"
+        if div_blocked:
+            gap_pp = abs(float(cons_div or 0.0)) * 100.0
+            how_to_bet = (
+                f"WAIT / PASS — model disagrees with sharp market by {gap_pp:.1f}pp. "
+                f"Check late injury or lineup news before betting."
+            )
+        elif clv_blocked:
+            how_to_bet = (
+                f"PASS at {ask_c}¢ — price is worse than sharp consensus. "
+                f"Only buy if ask drops to ≤ {max_c}¢."
+            )
+        elif err_blocked and sigma_p is not None:
+            how_to_bet = (
+                f"PASS at {ask_c}¢ — net edge ({net_edge * 100:.1f}pp) is inside model noise "
+                f"(±{float(sigma_p) * 100:.1f}pp). Wait for ask ≤ {max_c}¢."
+            )
+        else:
+            how_to_bet = f"PASS at {ask_c}¢ — only becomes a bet if ask drops to ≤ {max_c}¢."
+
+        take_profit = (
+            f"If filled at ≤ {max_c}¢, take profit if bid reaches {early_c}¢+ or hold to $1.00."
+        )
+        stop_or_avoid = f"Do not chase above {max_c}¢ after the {fee * 100:.1f}¢ contract fee."
+
+    return {
+        "verdict": verdict,
+        "how_to_bet": how_to_bet,
+        "take_profit": take_profit,
+        "stop_or_avoid": stop_or_avoid,
+        "max_buy_price": round(max_entry, 3),
+        "early_take_profit_price": early_bid,
+        "early_take_profit_roi_pct": early_roi,
+        "live_lock_price": live_lock_bid,
+        "live_lock_roi_pct": live_lock_roi,
+    }
+
